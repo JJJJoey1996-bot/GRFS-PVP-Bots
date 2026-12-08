@@ -1,0 +1,279 @@
+# PVP Bots Reverse-Engineering Address Table (GRFS PC v1.8)
+# module: aiclass = RVA relative to AICLASS_PC_F.dll base (preferred 0x10000000); dx11 = VA in Future Soldier DX11.exe (base 0x400000)
+module	area	name	kind	rva_or_va	note
+aiclass	entity	cEntityManager singleton ptr	data	0x7711e8	size 0xee4; static init 0x10607870
+aiclass	entity	cEntityManager::Create	func	0x378a0	allocs 0xee4 and calls ctor 0x19d4d0
+aiclass	entity	cEntityManager::ctor	func	0x19d4d0	inits +0x78 vec, +0xf8 512-slot table, +0x90c 91 type vecs
+aiclass	entity	cEntityManager::Lookup	func	0x19d810	eax=&handle(u16), arg1=cEntityManager*; index = handle & 0x1ff, checks [ent+0x18]==handle
+aiclass	entity	cEntityManager::RegisterEntity	func	0x19d860	inserts into +0x78 (if flags&3), +0x90c per-type vecs (IsOfType 1..0x5b), +0xec0 map
+aiclass	entity	cEntity::Init register site	code	0x199eb9	calls RegisterEntity after setting [esi+0x18]=handle and [esi+0x2c]|=4
+aiclass	entity	cEntity type-8 helper	func	0x3b20	looks up handle+0x24, calls vf+0x6c(8)
+aiclass	rules	cNetRulesManager singleton ptr	data	0x7710ec	size 0x3dc; static init 0x105fb000? (create at 0x2f7b0)
+aiclass	rules	cNetRulesManager::Create	func	0x2f7b0	allocs 0x3dc and calls ctor 0x8c250
+aiclass	rules	cNetRulesManager::ctor	func	0x8c250	vtable 0x1064d284 (12 slots); +0x8 gameMode, +0x24 state, +0xc4 15x16B, +0x1ec 3-team block
+aiclass	rules	cNetRulesManager vtable	vtable	0x64d284	12 slots; vf2=0x8d1e0, vf6=0x8cd40, vf11=0x8c6e0
+aiclass	rules	cNetRulesManager::vf6	func	0x8cd40	event handler (switches on event 0x25, 0x32, 0x7c; checks [esi+0x24] state)
+aiclass	adv	cAdversarialManager singleton ptr	data	0x771034	size 0x104; static init 0x105fc9e0
+aiclass	adv	cAdversarialManager::Create	func	0x38710	allocs 0x104
+aiclass	adv	cAdversarialManager::ctor	func	0x56ad0	vtable 0x1064343c (17 slots); +0xa swap flag
+aiclass	adv	cAdversarialManager vtable	vtable	0x64343c	17 slots; vf2=0x56fa0, vf11=0x56cc0, vf12=0x56a90, vf13=0x56910
+aiclass	adv	cAdversarialManager::SwapTeam	func	0x58e00	if [ecx+0xa]!=0 swaps team 1<->2
+aiclass	net	AI_NetworkManager singleton ptr	data	0x770ffc	static init 0x105fb5b0
+aiclass	net	AI_NetworkManager::ctor	func	0x3b711	vtable 0x1063eb38 (29 slots); +0x9e u16 flags, +0xa0 u8 flags
+aiclass	net	AI_NetworkManager vtable	vtable	0x63eb38	29 slots; vf2=0x3b9e0, vf6=0x3bab0, vf11=0x3b910, vf14=0x3c3a0
+aiclass	net	AI_NetworkManager::IsHostOrOnline	func	0x7b90	checks word [eax+0x9e] & 0x10 and !( & 0x20)
+aiclass	net	AI_NetworkManager::vf14	func	0x3c3a0	syncs network flags with cNetRulesManager+0x8
+aiclass	score	cScoreboardStatsManager singleton ptr	data	0x771118	static init 0x10602300
+aiclass	spawn	AI_SpawningPosManager singleton ptr	data	0x771014	manages AI_PlayerSpawningPosition
+aiclass	faction	cFactionManager singleton ptr	data	0x7710a8	Faction_Ghost / Faction_Russian / Faction_Pakistan
+aiclass	nme	cNMEManager singleton ptr	data	0x7710f4	NPC/enemy manager
+aiclass	api	AI API binding table ptr	data	0x75cc04	EXE->AICLASS function table ([api + id*4])
+aiclass	engine	Yeti engine/allocator ptr	data	0x76dd34	[pEngine] vf+0xd4 = alloc(size,0,0,0)
+dx11	input	INP_cl_SimulatedInputManager vtable	vtable	0x00da513c	17 funcs; ctor 0x40b100; 6 simulated input slots at +0x118
+dx11	input	INP_cl_SimulatedInputManager::vf3	func	0x0040b1c0	writes simulated axis/input float into slot buffer
+dx11	physics	moQueryRayCast vtable	vtable	0x00de0ca0	native engine raycast query (LOS / collision)
+dx11	nav	NAV_cl_CoverObject vtable	vtable	0x00de0814	cover objects in loaded world
+dx11	nav	nav::TaskPathFind vtable	vtable	0x00de05c8	pathfinding task
+dx11	lighthouse	Lighthouse::RSServer vtable	vtable	0x00d2f1d0	13 funcs; match server slots
+dx11	lighthouse	NET_cl_Server_LHHM vtable	vtable	0x00dde9c4	19 funcs; online Lighthouse match server
+dx11	lighthouse	REL_cl_Manager active ptr	data	0x00fe9a74	REL_cl_Manager_LHHM in LAN/Online, Local in offline
+aiclass	player	AI_EntityPlayer vtable	vtable	0x67f6f8	type_id 8 & 27; confirmed physical PVP player body via death/respawn capture
+aiclass	player	AI_EntityPlayer::Factory	func	0x1bd610	allocs 0x4c28 bytes and calls ctor 0x1bd690; reg at 0x680bb8
+aiclass	player	AI_EntityPlayer::ctor	func	0x1bd690	sets vtable 0x1067f6f8
+aiclass	player	AI_EntityPlayer::dtor	func	0x1c0100	destroys AI_EntityPlayer
+aiclass	net	AI_NetworkManager::OnPeerJoined	code	0x3b243	registers peer (+0x1c, count +0x9c), calls cNetRulesManager::OnPlayerJoined + Scoreboard::AddPlayer
+aiclass	rules	cNetRulesManager::OnPlayerJoined	func	0x93020	spawns cNetPlayer GAO (bank [0x10728e1c], elem 0x15) via InstantiateGAOFromBank and calls cNetPlayer::Init
+aiclass	score	cScoreboardStatsManager::AddPlayer	func	0xb7460	initializes 16-slot scoreboard (+0x0c, stride 0x38)
+aiclass	player	cNetPlayer::Init	func	0x1f3f40	inits cNetPlayer (+0xb4..+0xb7 team/class, +0xb8 userId, +0xbc peerId)
+aiclass	spawn	InstantiateGAOFromBank	func	0x9e4e0	dispatches to ApiTable+0x1b04 (replicated) or ApiTable+0x0504 (local)
+aiclass	spawn	InstantiateGAOFromBankInner	func	0x9eab0	calls ApiTable+0x1b04 (cdecl 6 args)
+aiclass	api	ApiTable::SpawnLocalGAO	field	0x0504	cdecl(bankIdx, elemIdx, pMatrix, parentGao, 0, a6, a7, flags) -> void* gao
+aiclass	api	ApiTable::GetLocalPeerId	field	0x0fb0	cdecl() -> uint32_t peerId
+aiclass	api	ApiTable::SpawnReplicatedGAO	field	0x1b04	cdecl(bankIdx, elemIdx, ownerPeerId, pMatrix, parentGao, flags) -> void* gao
+aiclass	player	cNetPlayer bank index global	data	0x728e1c	u8 bankIdx passed to InstantiateGAOFromBank in OnPlayerJoined
+aiclass	entity	AI_EntityThrown vtable	vtable	0x694e50	type_id 16, 17, 26; equipped/thrown gadget entity
+aiclass	entity	AI_PlayerSpawningPositionGroup vtable	vtable	0x68cb28	type_id 2, 73; PVP spawn position group
+aiclass	entity	AI_EntityObjectiveBase vtable	vtable	0x687118	type_id 3, 81, 83; PVP objective base
+aiclass	entity	AI_EntityGameTypeObject vtable	vtable	0x6d7200	type_id 3, 52; PVP game-mode objective zone
+aiclass	entity	SpectatorCamera vtable	vtable	0x6da9d8	type_id 2, 84; spectator cameras
+aiclass	entity	AI_EntityVehicle vtable	vtable	0x67b4c0	type_id 3, 4, 38; dynamic vehicle/destructible
+aiclass	entity	AI_HumanAttachments vtable	vtable	0x6815e8	type_id 2, 28; carry/attachment camera
+aiclass	entity	Projectile/AmmoPack vtable	vtable	0x667160	spawned during fire/drop in Round 1 & 3
+aiclass	entity	AI_ExplosiveObject vtable	vtable	0x6d37d8	spawned on grenade throw in Round 3 (14:55:23.606)
+aiclass	player	AI_MultiSpawnerPlayer::SpawnEntity	func	0x262930	reads bankIdx(vf+0x58), elemIdx(vf+0x54), flags(+0x20), calls InstantiateGAOFromBank
+aiclass	net	AI_NetworkManager vtable	vtable	0x63eb38	29 slots; vf14(+0x38) = 0x3c3a0 runs on main thread (tid observed 34476)
+aiclass	entity	cNetPlayer vtable	vtable	0x6815e8	type_id 2 & 28; previously mislabeled AI_HumanAttachments; confirmed via cNetPlayer[0] dump
+dx11	spawn	SpawnReplicatedGAO	func	0x00b69080	ApiTable+0x1b04; safely checks parent==null (0xb69086)
+dx11	spawn	SpawnLocalGAO	func	0x00b885e0	ApiTable+0x0504
+dx11	net	NetObjectOwnerSetup	func	0x00a51ac0	checks ownerPeerId==0xff (0xa51b0b); !=local & !=0xff derefs [peer+0x80] (0xa51b2b)
+aiclass	player	AI_EntityPlayer::vf18	func	0x1c18a0	vtable+0x48; sets team/allegiance, calls cNetRulesManager::OnPlayerBodySpawned
+aiclass	rules	cNetRulesManager::OnPlayerBodySpawned	func	0x92670	adds local players (+0x2c&1) to +0x64, registers team list +0x74, binds cNetPlayer
+aiclass	rules	cNetRulesManager::FindNetPlayerByUserId	func	0x92b50	scans +0x1d8 cNetPlayer* array matching [cNetPlayer+0xb8] == userId
+aiclass	player	cNetPlayer::BindBody	func	0x1f2440	links [cNetPlayer+0x270]=handle and [AI_EntityPlayer+0x46fc]=cNetPlayer*
+aiclass	player	AI_EntityPlayer::GetTeam	func	0xee7c0	vtable+0xbc; returns [ecx+0x88]
+aiclass	player	AI_EntityPlayer::SetTeam	func	0xee7d0	vtable+0xc0; sets [ecx+0x88]
+aiclass	api	ApiTable::SetGaoAllegiance	field	0x0bd8	cdecl(pGao, allegiance) where 0=self, 1=ally, 2=enemy
+aiclass	api	ApiTable::SetGaoTeam	field	0x3bcc	cdecl(pGao, teamId)
+aiclass	player	cNetPlayer::vf18	func	0x1f1310	vtable 0x6815e8+0x48; if flags&1 takes over local camera; registers NetRules + Scoreboard
+aiclass	player	cNetPlayer::CreateB0	func	0x1f3cf0	allocs 0x1c-byte subobject at [cNetPlayer+0xb0]
+aiclass	rules	cNetRulesManager::RegisterNetPlayer	func	0x92800	registers cNetPlayer into cNetRulesManager player vector (+0x1cc)
+aiclass	score	cScoreboardStatsManager::OnNetPlayerSpawned	func	0xb7040	adds spawned cNetPlayer to scoreboard stats
+aiclass	score	cScoreboardStatsManager::SyncToUI	func	0xb7460	__stdcall(scoreMgr, peerId) ret 8; pushes 16 scoreboard slots + peerId to Flash HUD
+aiclass	health	cHealthComponent::ApplyDamage	func	0xa100	decrements [esi+0x54] ([ent+0x178]) if bit 1 (0x2 ALIVE) in [esi+0x4c] ([ent+0x170]) is set
+aiclass	damage	cPlayerDamageState vtable	vtable	0x6c0c68	constructed at 0x39d4a0 (inside AI_EntityPlayer::vf18); slot +0x44 (0x6c0cac) = OnDamage
+aiclass	damage	cPlayerDamageState::OnDamage	func	0x39d820	__thiscall(this, dmgEvent, arg2) ret 8; gates and applies PVP bullet/explosive damage to victim
+dx11	spawn	GetGaoVisualNode?	func	0x00b774d8	dereferences [cNetPlayer+0x18]->[+0x8] during AI_EntityPlayer::vf18; faults when dummy +0x18 == NULL
+aiclass	weapon	AI_EntityPlayer::UpdateWeaponLoadoutFSM	func	0x155b30	FSM on player+0x25c0 (0->1->2->3->5->6->7); calls vt+0x3b0 while state==0
+aiclass	weapon	AI_EntityPlayer::PrepareWeaponLoadout	func	0x1d1420	vt[+0x3b0] slot 0x67faa8; checks cNetPlayer+0x6f0..0x6f2 via 0x1d42e0, sets +0x2319/+0x230c/+0x230d/+0x230e and state=1
+aiclass	weapon	AI_EntityPlayer::TransitionWeaponFSM2	func	0x155c00	state 0->2 weapon inventory init + calls 0x11a2d0
+aiclass	weapon	AI_EntityPlayer::TransitionWeaponFSM5	func	0x155c50	vt[+0x3b4] slot 0x67faac; sets state=3
+aiclass	weapon	AI_EntityPlayer::SpawnWeaponSlots	func	0x155cc0	spawns weapon GAOs (bank=0x2b) when state==3 via 0x11a500->0x11a560
+aiclass	weapon	AI_EntityPlayer::FinishWeaponEquip	func	0x155d20	transitions state=5->6/7 and calls 0x11a650
+aiclass	weapon	AI_EntityPlayer::PostWeaponEquip	func	0x1d1600	vt[+0x3b8] slot 0x67fab0
+aiclass	weapon	cNetPlayer::IsLoadoutReady	func	0x1d42e0	returns ([cNetPlayer+0x6f0] && [0x6f1] && [0x6f2]) != 0
+aiclass	player	AI_EntityPlayer::GetClassId	func	0x1d3210	vt[+0x1d0]; queries ApiTable+0x2090 and maps to 0..3/4
+aiclass	weapon	Weapon bank index byte	data	0x728e10	u8 bank index 0x2b
+aiclass	weapon	Default class loadout table ptr	data	0x771000	class weapon defaults (+0x6c/+0x70 elem IDs, indexed by class*0x28)
+aiclass	ui	cNetRulesManager::GetPlayerNameByUserId	func	0x925a0	calls ApiTable+0x308c (ret RVA 0x0925b7), loops ApiTable+0x30d4 == uid, else ApiTable+0x3090
+aiclass	ui	updateScoreboard HUD builder	func	0x4607d0	formats "%ls,%d,..." via ApiTable+0x3074/+0x3090/+0x3080/+0x2e80/+0x30c8/+0x30f4/+0x2eb4
+aiclass	ui	End-of-round scoreboard builder	func	0x3eae40	same ApiTable+0x3074/+0x3090/+0x3080/+0x2e80/+0x30c8/+0x3090 lookup per scoreboard slot
+aiclass	api	ApiTable::GetPlayerInfo2E80	field	0x2e80	cdecl(idx, outBuf, 3) -> fills rank/avatar/etc
+aiclass	api	ApiTable::GetPlayerFlag2EB4	field	0x2eb4	cdecl(idx) -> u8
+aiclass	api	ApiTable::GetSessionIdxByUid	field	0x3074	cdecl(userId) -> int sessionIdx (-1 if missing -> skipped in scoreboard)
+aiclass	api	ApiTable::GetPlayerInfo3C	field	0x3080	cdecl(idx, outBuf, 0x3c) -> fills platform/badge info
+aiclass	api	ApiTable::GetSessionCount	field	0x308c	cdecl() -> int peer count (guarded caller ret RVA 0x0925b7)
+aiclass	api	ApiTable::GetPlayerName	field	0x3090	cdecl(idx) -> wchar_t* (caller copies via 0x10002ee0 and frees via EngineApi+0x54)
+aiclass	api	ApiTable::GetPlayerFlag30C8	field	0x30c8	cdecl(idx) -> u8
+aiclass	api	ApiTable::GetUserIdByIdx	field	0x30d4	cdecl(idx) -> uint32_t userId
+aiclass	api	ApiTable::GetPlayerFlag30F4	field	0x30f4	cdecl(idx, arg) -> u8
+aiclass	engine	EngineApi::FreeWString	field	0x54	__thiscall(engineApi, wchar_t* ptr) ret 4 in [[AICLASS+0x76dd34]] vtable
+aiclass	weapon	AI_ProjectileManager singleton ptr	data	0x77100c	used by bullet/projectile spawn (0x10048a90)
+aiclass	input	cInputManager singleton ptr	data	0x7710d0	polls ApiTable+0x144/+0x148 via 0x10086470..0x10086570
+aiclass	cover	cCoverManager singleton string	rdata	0x6efd70	ref'd at 0x10625ff0; used with NAV_cl_CoverObject & MPCover_Arenas
+aiclass	human	AI_EntityHuman::Update	func	0x150fb0	shared base Update called by AI_EntityPlayer::vf20 (0x1c5a30)
+aiclass	player	AI_EntityPlayer::GetPos	func	0x0041c0	vt[+0x070]: float* __thiscall(float* out3, u32 zero) ret 8
+aiclass	player	AI_EntityPlayer::GetDir	func	0x0041f0	vt[+0x078]: float* __thiscall(float* out3, u32 zero) ret 8
+aiclass	player	AI_EntityHuman::GetActiveWeapon	func	0x15d640	vt[+0x0f8]: void* __thiscall() returns cWeapon* from +0x22f8[+0x22fc]
+aiclass	player	AI_EntityHuman::GetBonePos	func	0x15c7a0	vt[+0x110]: void __thiscall(float* out3, u32 boneId) ret 8 (bone 7=head/upper torso)
+aiclass	human	AI_EntityHuman::StopMove	func	0x157170	vt[+0x1f4]: void __thiscall() zeroes [+0x520] moveSpeed01
+aiclass	human	AI_EntityHuman::SetMoveDirection	func	0x157180	vt[+0x1fc]: void __thiscall(const float* dir3, float speed01, u32 bFlag) ret 0xc; checks [+0x210]&0x200000 and sets [+0x524]=bFlag (1 required when loco+0x228&2)
+aiclass	human	AI_EntityHuman::SetAimTargetEntity	func	0x158e40	vt[+0x214]: u8 __thiscall(u32 handle, u32 boneId, float speed, u32 flags) ret 0x10
+aiclass	human	AI_EntityHuman::SetAimTargetGao	func	0x158930	vt[+0x218]: u8 __thiscall(...) ret 0x18
+aiclass	human	AI_EntityHuman::SetAimDirection	func	0x158550	vt[+0x21c]: u8 __thiscall(float dirX, float dirY, float dirZ, float speed, u32 flags) ret 0x14; normalizes direction vec into [+0x458/+0x45C] yaw/pitch
+aiclass	human	AI_EntityHuman::SetMoveParams	func	0x15c730	vt[+0x2b4]: void __thiscall(float speed01, float yawRad, float f528, float f52c, u32 b530) ret 0x14
+aiclass	human	AI_EntityPlayer::UpdateLocomotion	func	0x162410	void __stdcall(void* entity) ret 4; pushes [+0x520/+0x534/+0x450] into cPlayerLocomotionCtrl::vt[+0x20]
+aiclass	human	cPlayerLocomotionCtrl::vf8	func	0x2490d0	vtable 0x674558+0x20; drives native movement/turning on [player+0x2b0c] ([player+0x53c])
+aiclass	weapon	FireParams::InitDefault	func	0x043760	eax=NativeFireParams* (0x68 B); zero-inits + sets +0x45=1, +0x55=1, +0x56=1
+aiclass	weapon	cWeapon::Trigger	func	0x10c790	vt[+0x090]: u8 __thiscall(u32 pullTrigger, const NativeFireParams* fp) ret 8; spawns bullet
+aiclass	weapon	cWeapon::SpawnBulletFromSlot	func	0x10ffc0	vt[+0x094]: void __thiscall() reads [+0xf0] NativeFireParams and [+0xa0] ownerHandle -> AI_ProjectileManager::SpawnBullet (0x47990); CreateProjectile (0x45bf4..0x45c03) sets [proj+0x6ee]=1 only if fp.b0!=0 && (shooter+0x2c)&1
+aiclass	weapon	cWeapon::RefillAmmo	func	0x10df70	eax=cWeapon*; refills [+0x17c] reserve via vt[+0x84](0)
+aiclass	weapon	cWeapon::Reload	func	0x10e0c0	eax=cWeapon*; transfers [+0x17c] reserve -> [+0x17e] mag up to [+0x348] maxMag
+aiclass	player	AI_EntityPlayer::vf19 (UpdateRemote)	func	0x1c42d0	vt[+0x4c] slot 0x67f744; hook redirects Bots -> AI_EntityHuman::Update (0x150fb0)
+aiclass	player	AI_EntityHuman::SyncPostureBits	func	0x15cb50	void __usercall(eax=ent*), 0 stack args, ret; syncs +0x2258/+0x225c/+0x2260 -> loco anim
+aiclass	player	AI_EntityPlayer::vt[+0x3f8] PostureToAnim	func	0x15e6c0	u32 __thiscall(u32 bitIdx1_30, u32* outGroup, u32* outState) ret 0xc
+aiclass	player	PostureToAnim jump table	data	0x15e900	30 entries mapping bitIdx 1..30 (mask 1<<(idx-1)) -> (animGroup, animState)
+aiclass	player	AI_EntityPlayer::ClearRushAndCoverSwap	func	0x159780	__usercall(esi=ent*); clears 0x4000 & 0x8000 in +0x2258 and calls SyncPostureBits
+aiclass	player	AI_EntityPlayer::ClearPosture4000_8000	func	0x156d56	__usercall(edi=ent*); clears 0x4000 & 0x8000 in +0x2258 and calls SyncPostureBits
+aiclass	player	AI_EntityPlayer::vt[+0x15c] VisUpdate	field	0x15c	updates outline [+0x33d9] from [+0x1c5] detected flag (0x1c1734)
+aiclass	player	AI_EntityPlayer::vt[+0x248] SetAimMode	func	0x1c3f00	void __thiscall(u32 aimMode) ret 4 (0=hip, 1=ADS, 2=irons)
+aiclass	player	AI_EntityPlayer::StartReload	func	0x16b3e0	void* __stdcall(void* ent) ret 4; starts Action 0x09 (Reload)
+aiclass	player	AI_EntityPlayer::SetCrouch	func	0x156dd0	void __thiscall(bool enable, u32 a, bool checkLocal) ret 0xc
+aiclass	player	AnimGroup/AnimState loco push	func	0x147b10	pushes (animGroup, animState) to [ebx+0x260]/[ebx+0x24c] (pop=0x147bd0)
+aiclass	action	cActionPlayerMove vtable	vtable	0x6c22a0	ctor 0x3aab00, Update 0x3aac00; manages Walk (0x01) / SafeZoneJog (0x08) / ADS (0x100)
+aiclass	action	cActionPlayerRush vtable	vtable	0x6c31e0	OnEnter 0x3b7360 (sets 0x4000 at 0x3b776f), Update 0x3b7d40, OnExit 0x3b8410
+aiclass	action	cActionCoverSwap::OnEnter site	code	0x392f4c	sets +0x2258 bit 0x8000 (CoverSwap sprint) on cover-to-cover move
+aiclass	sensor	cIntelElementFamily singleton ptr	data	0x771258	manages inline IntelElement slots and sensor detections
+aiclass	sensor	cSensorGrenade vtable	vtable	0x69e428	pulse entity; +0x20c ownerHandle, +0x230 radius, +0x23c count, +0x244 handles*
+aiclass	sensor	IntelElement::HandleMsg5B	func	0x298e30	void __usercall(eax=IntelElement*, edx=const u8* msg7), ret
+aiclass	sensor	AI_EntityPlayer::UpdateSensorOutline	func	0x1d2ea0	void __usercall(esi=ent*), 0 stack args, ret; drives +0x46e4/+0x46e8/+0x33d9 red outline
+aiclass	sensor	AI_EntityPlayer::Sub2A78Update	func	0x298610	void __usercall(eax=ent+0x2a78, float dt) ret 4; updates inline IntelElement
+aiclass	sensor	AI_EntityPlayer::Sub247CUpdate	func	0x286360	void __usercall(eax=ent+0x247c, float dt) ret 4
+aiclass	cover	cCoverManager singleton ptr	data	0x7713a4	Singleton<cCoverManager>; +0x8bc holds 0x5f0 nav pathfind params (sentinel 0xabcdabcd at +0x5ec)
+aiclass	api	ApiTable::AnimCheckFlag14DC	field	0x14dc	u8 __cdecl(void* pGao, u32 flagId)
+aiclass	api	ApiTable::AnimGetChannel2160	field	0x2160	int32_t __cdecl(void* pGao, u32 chId)
+aiclass	api	ApiTable::CoverFindNearest	field	0x259c	u32 __cdecl(const float* pos3, float radius, u32 onlyHigh) -> coverId
+aiclass	api	ApiTable::CoverIsValid	field	0x25c8	u8 __cdecl(u32 coverId)
+aiclass	api	ApiTable::CoverGetInfoPrep	field	0x2b3c	u32 __cdecl(u32 coverId); follow with EngineApi->vt[+0x30]() -> NativeCoverInfo* (0x30 B)
+aiclass	api	ApiTable::NavPathFindRequest	field	0x2d14	void* __cdecl(u32 navGraphZero, const float* start3, const float* end3, const void* params5F0, u32 sz5F0)
+aiclass	api	ApiTable::NavPathFindRelease	field	0x2d18	void __cdecl(void* pathObj)
+aiclass	engine	EngineApi::GetCoverInfoPtr	field	0x30	const NativeCoverInfo* __thiscall(engineApi) ret 0
+aiclass	loadout	kStaticWeaponTable	data	0x7288d0	7 weapon categories x 16 u32 elem IDs (stride 0x40)
+aiclass	loadout	Character PackID descriptor init	code	0x7543b	GhostRiflemanPackID..BodarkEngineerPackID (+0x20..+0x34)
+aiclass	net	Adversarial::EnablePingHostKicker	data	0x72690c	u32 in .data; setting 0 skips PingHostKicker (0x8df30) at 0x90e72
+aiclass	net	Adversarial::MaxIdleTime	data	0x7268e0	u32 in .data; setting 0 (with NetRules+0x354<=0) disables idle kick (0x8dc1f)
+dx11	physics	moQueryRayCast::Submit	func	0x009a19e0	u32* __fastcall(const float* start, void* edx, u32* outHandle, const float* end, u32 f1, u32 f2, void* const* ignore, u32 ignoreCnt, float radius, u32 bFlag, u32 queueId) ret 0x24
+dx11	physics	moQueryRayCast::Flush	func	0x006996b0	void __cdecl(u32 queueId, u32 wait)
+dx11	physics	moQueryRayCast::IsReady	func	0x006996d0	u8 __cdecl(u32 handle)
+dx11	physics	moQueryRayCast::GetHits	func	0x006996f0	u8 __cdecl(u32 handle, void** outHits, u32* outCount)
+aiclass	player	AI_EntityPlayer::vt[+0x3fc] CoverPostureToAnim	func	0x1ceb70	vt[+0x3fc] slot; jump table 0x1cf0a0 mapping +0x225c/+0x2260 cover-lean masks -> (animGroup, animState)
+aiclass	cover	CoverGetInfoPrep wrapper	func	0x04e300	calls ApiTable[+0x2b3c] + EngineApi->vt[+0x30] -> NativeCoverInfo* (0x30 B)
+aiclass	cover	NativeCoverInfo::Copy	func	0x12ea60	copies 0x30 B NativeCoverInfo; caller 0x12e965 negates +0x04..+0x0c dir normal
+aiclass	action	cActionCoverEntry::OnEnter	func	0x390870	checks +0x208==0x14, calls cPlayerCover helpers 0x1e4220 / 0x07f0e0 / vt[+0x2ac]
+aiclass	entity	LookupEntityByHandlePtr	func	0x59d10	cEntity* __cdecl(const u16* pHandle)
+aiclass	spawn	DestroyGAO	func	0x9e610	void __usercall(esi=void* pGao), ret; calls 0x9e710 + ApiTable+0x43c
+aiclass	spawn	ReleaseGAOHandleByPtr	func	0x9e710	void __usercall(eax=cGaoHandleMgr*, stack void* pGao) ret 4
+aiclass	player	cNetPlayer::DespawnBody	func	0x1f40e0	destroys cNetPlayer's previous body GAO (+0x270) via DestroyGAO and sets +0x272=1
+aiclass	api	ApiTable::TableGetCount	field	0x0010	u32 __cdecl(void* table)
+aiclass	api	ApiTable::TableGetEntry	field	0x0018	void* __cdecl(void* table, u32 idx)
+aiclass	api	ApiTable::TableGetEntryById	field	0x001c	void* __cdecl(void* table, u32 id)
+aiclass	api	ApiTable::DestroyGAO	field	0x043c	void __cdecl(void* pGao)
+aiclass	appear	BanksIndex::CharacterHeads	data	0x728e48	u8 bankIdx for heads/helmets
+aiclass	appear	BanksIndex::CharacterPacks	data	0x728e4c	u8 bankIdx for backpacks/rigs
+aiclass	appear	st_CharacterHeadSpec table ptr	data	0x7712e0	table queried via ApiTable+0x10/+0x18/+0x1c (+0x08 i32 elem, +0x18 team, +0x1c bodySpec)
+aiclass	appear	st_CharacterHeadVariantSpec table ptr	data	0x7712e4	head variant customization table (+0x18/+0x1c i32)
+aiclass	appear	st_CharacterBodySpec table ptr	data	0x7712e8	body mesh customization table (+0x08 u8 elem in bank 0x37, +0x1c team, +0x20 bodySpec 0x14..0x1c)
+aiclass	appear	AI_MultiSpawnerPlayer::GetElemIdx	func	0x2629a0	maps (team=1..2, bodySpec=0x14..0x1c) -> bank 0x37 elem (Ghost 0x64..0x7a, Bodark 0xc8..0xde)
+aiclass	appear	AI_EntityPlayer::EquipCharacterPacks	func	0x1d9ad0	called in vf[18] at 0x1c1e3d; reads +0x108 bodySpec & 0x728e4c bank
+aiclass	appear	AI_EntityPlayer::EquipCharacterHead	func	0x1d9c50	called in vf[18] at 0x1c1e44; reads +0x4b88 headElemIdx & 0x728e48 bank
+aiclass	appear	AI_EntityPlayer::ApplyHeadVariant	func	0x1d9d80	called in vf[18] at 0x1c1e65; reads +0x4b78 headVariantId
+aiclass	weapon	AI_EntityPickUpWeapon vtable	vtable	0x695e68	base pickup/dropped weapon vtable (ctor 0x2a7480)
+aiclass	weapon	AI_NetDroppedWeapon vtable1	vtable	0x696080	dropped weapon derived vtable 1
+aiclass	weapon	AI_NetDroppedWeapon vtable2	vtable	0x696298	dropped weapon derived vtable 2
+aiclass	weapon	AI_NetDroppedWeapon vtable3	vtable	0x6964b0	dropped weapon derived vtable 3
+aiclass	weapon	AI_NetDroppedWeapon::SetOwnerHandle	func	0x2a92a0	writes owner player handle into +0x570 NetVar (+0x57c value)
+aiclass	cover	AI_EntityHuman::SetCoverPosture	func	0x156af0	void __thiscall(u32 enable, u32 checkLocal) ret 8; updates +0x225c/+0x2260 from +0x67c
+aiclass	cover	AI_EntityHuman::EnterCover	func	0x15c280	void __thiscall(const float* outNormal3, u32 bRight, u32 isHigh) ret 0xc; sets +0x392|=2, +0x690/+0x670/+0x680
+aiclass	cover	AI_EntityHuman::LeaveCover	func	0x15c340	void __thiscall() ret 0 (tail vt+0x388); restores +0x392 Free bit, clears cover
+aiclass	cover	AI_EntityHuman::SetCurrentCoverHeight	func	0x15c650	void __usercall(eax=ent*, edi=isHigh, stack u32 bRight) ret 4
+aiclass	cover	AI_EntityHuman::AlignToCoverNormal	func	0x1613d0	void __usercall(eax=ent*), 0 stack args, ret; aligns +0x440 yaw & snaps loco
+aiclass	cover	AI_EntityPlayer::LeaveCover	func	0x1cf870	calls AI_EntityHuman::LeaveCover + clears cover anim state
+aiclass	cover	AI_EntityPlayer::UpdateCoverPosture	func	0x1cfdb0	updates +0x225c/+0x2260 cover sub-postures
+aiclass	cover	AI_EntityPlayer::EnterCover	func	0x1d0040	calls AI_EntityHuman::EnterCover and attaches cover state
+aiclass	cover	cActionCoverMove::Update	func	0x3887e0	drives SetMoveParams + UpdateCoverPosture during cover slide
+aiclass	cover	kPlayerStartCoverAction87	func	0x3952f0	void* __stdcall(void* ent) ret 4; activates pool[60] Action 0x87 (vt+0x6803D0)
+aiclass	cover	kPlayerStopCoverAction87	func	0x1e4220	void* __usercall(eax=void* ent) ret 0; stops active Action 0x87
+aiclass	cover	ApiOff::kCoverFindInCylinder	api	0x2b38	u32 __cdecl(const float* cyl5, u32 maxCnt, u32 zero, u32 one) -> cover list handle; cyl5={x,y,z,minRadius,maxRadius}
+aiclass	cover	ApiOff::kCoverListGetCount	api	0x1b80	u32 __cdecl(u32 listHandle) -> cover count in cylinder list
+aiclass	cover	ApiOff::kCoverListGetId	api	0x1b88	u32 __cdecl(u32 listHandle, u32 idx) -> coverId
+aiclass	cover	ApiOff::kCoverListIsValid	api	0x1ba8	u8 __cdecl(u32 listHandle) -> validity check before release
+aiclass	cover	ApiOff::kCoverListRelease	api	0x1bac	void __cdecl(u32 listHandle) -> frees cover cylinder list handle
+dx11	cover	kCoverFindInCylinder	func	0x00b658d0	ApiOff::kCoverFindInCylinder impl; cyl5={x,y,z,minRadius,maxRadius}, cap=0x64
+dx11	cover	kCoverGetInfoPrep	func	0x00b64220	ApiOff::kCoverGetInfoPrep impl; zone+0x2154 cCoverData (+0x14 nodes, +0x34 remap, +0x3a count)
+dx11	cover	CoverNodeToInfo	func	0x009bd640	populates NativeCoverInfo from cover node (+0x08 dir, +0x7c pos, +0x98/+0x9a/+0x9b flags)
+dx11	cover	g_CoverZoneTablePtr	ptr	0x00ff0bdc	+0xa1c active zone ID array (terminated by 0xffffffff)
+dx11	cover	g_WorldZoneMapPtr	ptr	0x00fe92f8	+0x78 count, +0x7c entry array (stride 0x10; +0x08 zoneId, +0x0c zonePtr -> +0x2154 covDb)
+aiclass	cover	ComputeCoverPostureIdx	func	0x1cf8b0	computes cover posture anim index from +0x67c/+0x68c flags
+aiclass	cover	CoverPostureToAnim	func	0x1ceb70	vt[+0x3fc]; maps +0x225c (0x1cf11c) & +0x2260 (0x1cf0a0) cover pose bits to anim pairs
+aiclass	cover	CoverSwapStart	func	0x392f4c	sets +0x2258 |= 0x8000 (cActionCoverSwap) during cover-to-cover sprint
+dx11	cover	CoverTypeDecode	func	0x009bd1a0	decodes cCoverNode+0x98/+0x9a/+0x9b type & edge bits
+aiclass	cover	kPlayerStartCoverAction22	func	0x3951f0	void* __stdcall(void* ent) ret 4; starts Action 0x22 (called at 0x103852c5)
+aiclass	cover	kPlayerStartCoverAction23	func	0x3950f0	void* __stdcall(void* ent) ret 4; starts Action 0x23 (called at 0x103852d2 right before EnterCover)
+aiclass	cover	kPlayerStartCoverAction3A	func	0x395670	void* __stdcall(void* ent) ret 4; starts Action 0x3A (called at 0x103916f8)
+aiclass	cover	kPlayerStartCoverAction3D	func	0x3953f0	void* __stdcall(void* ent) ret 4; starts Action 0x3D (called at 0x1038bad2)
+aiclass	cover	kPlayerStartCoverActionA0	func	0x395570	void* __stdcall(void* ent) ret 4; starts Action 0xA0 (called at 0x1038f26a)
+aiclass	cover	PlayerOff::kCoverHeightByte2299	offset	0x2299	u8 posture/height state written at 0x1015cfb5 and passed to SetCurrentCoverHeight
+aiclass	cover	kAct23SetAnimId	func	0x37d7a0	void __usercall(eax=act23, ecx=animId) ret 0; sets act23+0x38
+aiclass	cover	kAct23SetCoverFlags	func	0x1e18e0	void __usercall(eax=act23, cx=target68C) ret 0; sets act23+0x34
+aiclass	cover	kAct23SetTargetPos	func	0x37d950	void __thiscall(void* act23, float x, float y, float z) ret 0xC; sets act23+0x40
+aiclass	cover	kAct23SetTargetDir	func	0x37d7e0	void __thiscall(void* act23, float dx, float dy, float dz) ret 0xC; sets act23+0x4C
+aiclass	cover	kCoverSwapFastEntryGestures	ptr	0x76d3f0	uint32_t[3] l_CoverSwapFastEntryGesture runtime anim IDs
+aiclass	cover	kCoverFastEntryGestures	ptr	0x76d3fc	uint32_t[9] l_CoverFastEntryGesture runtime anim IDs
+aiclass	cover	kCoverEntryGestures	ptr	0x76d420	uint32_t[3] l_CoverEntryGesture runtime anim IDs
+aiclass	cover	PlayerOff::kCoverAction23Obj	offset	0x3524	embedded Action 0x23 (cActionCoverEnter, vt+0x680368, +0x0C state)
+aiclass	cover	PlayerOff::kWeaponShootAction04Obj	offset	0x9c4	embedded Action 0x04 (vt+0x671478, active during cover aim/fire)
+aiclass	cover	PlayerOff::kVaultAction10Obj	offset	0x1bd8	embedded Action 0x10 (vt+0x672348, low-cover vault over)
+aiclass	objective	cGameModeConflict vtable	vtable	0x6df9e8	Conflict game mode (+0x08 modeByte=2, +0x4c team score)
+aiclass	objective	AI_EntityObjectiveGroup vtable	vtable	0x6879d8	groups paired team objectives at each Conflict site
+aiclass	objective	AI_UsableObject::Update	func	0x497470	vt[+0x50] on 0x6d7200; checks [user+0x3874]==this->handle, else clears +0x168/+0x174
+aiclass	objective	AI_UsableObject::OnNetMsg	func	0x497bcc	sets usableObj+0x168 NetVar<u16> (+0x174 userHandle) via 0x173e80
+aiclass	objective	AI_EntityPlayer::SetUsableObjHandle	func	0x1d9990	void __usercall(eax=ent, ecx=const u16* pHandle) ret 0; writes [ent+0x3874] & marks NetVar dirty
+aiclass	objective	NetVarU16::Set	func	0x173e80	void __usercall(eax=netVarPtr, stack const u16* pVal) ret 4; writes [netVar+0x0c]
+aiclass	objective	PlayerOff::kUseObjActionObj	offset	0x382c	embedded cActionUseObject (vt +0x6801b0); +0x48 (ent+0x3874) = target usableObj handle
+aiclass	nav	NavPathParams::InitProfile	func	0x2b20e0	void __usercall(eax=params5F0, ecx=profileId) ret 0; profile=2 used by RB Coordination pathfinder (0x0b48a2)
+aiclass	nav	NavPathFind::CoordCaller1	code	0x0b48f5	RB Coordination / squad pathfind caller of ApiTable+0x2d14 using InitProfile(2)
+aiclass	nav	NavPathFind::PathMgrCaller	code	0x2b2c9d	main path manager caller of ApiTable+0x2d14
+aiclass	nav	NavPathFind::CoordCaller2	code	0x5796ec	AR tactical path caller of ApiTable+0x2d14
+aiclass	nav	NavPathFind::CoordCaller3	code	0x5b0174	HUD intel/objective path caller of ApiTable+0x2d14
+aiclass	objective	kPlayerStartUseObjAction46	func	0x39a730	void* __stdcall(void* ent) ret 4; activates embedded cActionUseObject (0x46) in ent+0x1fe0 and drives anim ch 0x17
+aiclass	objective	kPlayerStopUseObjAction46	func	0x399830	void* __usercall(eax=ent) ret 0; stops Action 0x46 in ent+0x1fe0 via 0x1007c350
+aiclass	objective	kUseObjActionSetTarget	func	0x4d1b20	void __usercall(eax=act46, ecx=const u16* pHandle) ret 0; writes [act46+0x48] and marks NetVar dirty
+aiclass	objective	kUsableObjSendComplete37	func	0x39a830	void* __stdcall(void* usableObj) ret 4; enqueues NetMsg 0x37 (UseComplete) onto usableObj
+aiclass	objective	kUsableObjFindObjective	func	0x497f70	void* __stdcall(void* usableObj, void* playerEnt) ret 8; finds paired AI_EntityObjectiveBase* for playerEnt team
+aiclass	objective	kGameModeOnObjectiveHacked	func	0x057740	void __stdcall(void* objEnt, void* netPlayer) ret 8; notifies active cGameModeConflict of objective completion
+aiclass	objective	ApiOff::kGaoGetAnimChannelProgress	offset	0x215c	float __cdecl(void* pGao, u32 channel); ch 0x17 returns [0..1] cActionUseObject progress (queried at 0x1005765b)
+aiclass	objective	AI_UsableObject::OnUseCompleted	func	0x4976c0	void __usercall(esi=usableObj, eax=playerEnt); called by cActionUseObject event 0xD3 (0x104d1be5) if flags&1
+aiclass	objective	AI_UsableObject::CommitUseCompleted	func	0x497720	void __stdcall(void* usableObj, void* netPlayer) ret 8; host completion for Conflict/Decoy/Sabotage/Siege -> calls 0x10215310 + GAO event 0x121
+aiclass	objective	AI_EntityObjectiveBase::OnCompleted	func	0x215310	called by CommitUseCompleted (0x104977ee) to award score and advance objective state
+aiclass	objective	cActionUseObject::OnEventD3	func	0x4d1b70	handles anim event 0x226/0xD3 at 100% hack completion; gates 0x4976c0 on local flags&1
+aiclass	movement	cActionCrossing vtable	vtable	0x6719b0	recorded high-ledge drop-down (A key) action pool at ent+0xb44..0xd94 (5 slots stride 0x94, IDs 0x3b..0x3f)
+aiclass	movement	cActionUseLadder vtable	vtable	0x6762c0	Action 0x2D cActionUseLadder at ent+0x3990; +0x54 phase, +0x58 speed, +0x5c numRungs, +0x5d curRung, +0x5e targetRung
+aiclass	nav	cActionCoordination vtable	vtable	0x6800f0	recorded RB dynamic guidance / coordination action at ent+0x3740
+aiclass	movement	kComputeCrossingFromNav	func	0x198a60	void __stdcall(ent, wp0, wp1, wp2, outType, outSteeple, outSubAnim, outEndPos3) ret 0x20 (eax/ecx stack args at +0x198a60); resolves nav crossing triple (6..13 -> 5 -> 6..13)
+aiclass	movement	kPlayerStartVaultAct10	func	0x376eb0	void* __stdcall(void* ent) ret 4; starts Action 0x10 (cActionVault, crossType 1/2)
+aiclass	movement	kPlayerStartCrossAct11	func	0x377030	void* __stdcall(void* ent) ret 4; starts Action 0x11 (cActionCrossing, crossType 4 jump-down / obstacle cross)
+aiclass	movement	kActSetCrossSubAnim	func	0x4c57b0	void __usercall(eax=act, cx=subAnim) ret 0; sets Action 0x10/0x11 subAnim ID
+aiclass	movement	kActSetCrossEndPos	func	0x4cbbe0	void __thiscall(void* act, float x, float y, float z) ret 0xC; sets Action 0x10/0x11 end position
+aiclass	movement	kAct11SetAnchor	func	0x36cd40	void __thiscall(void* act11, float x, float y, float z) ret 0xC; sets Action 0x11 anchor position
+aiclass	movement	kAct11SetDir	func	0x36cde0	void __thiscall(void* act11, float dx, float dy, float dz) ret 0xC; sets Action 0x11 facing/traversal dir
+aiclass	movement	kAct10SetAnchor	func	0x36cfe0	void __thiscall(void* act10, float x, float y, float z) ret 0xC; sets Action 0x10 anchor position
+aiclass	movement	kAct10SetDir	func	0x36d080	void __thiscall(void* act10, float dx, float dy, float dz) ret 0xC; sets Action 0x10 facing/traversal dir
+aiclass	movement	kFindNearestLadder	func	0x36df70	void* __cdecl(float x, float y, float z, u32* outIsTop); returns ladderRef* near NavMesh ladder triple
+aiclass	movement	kLadderRefResolve	func	0x36e0b0	void* __thiscall(void* ladderRef); resolves handle to AI_Ladder* (+0x14 pGao, +0x18 occupied, +0x28 numRungs)
+aiclass	movement	kPlayerStartLadderAct2D	func	0x376d30	void* __stdcall(void* ent) ret 4; starts Action 0x2D (cActionUseLadder, ent+0x3990)
+aiclass	movement	kLadderComputeStartPos	func	0x4875c0	float* __usercall(edi=AI_Ladder*, esi=float outPos3[3], stack u32 isTop) ret 4
+aiclass	movement	kAct2DSetStartPos	func	0x36ce80	void __thiscall(void* act2D, float x, float y, float z) ret 0xC; sets Action 0x2D anchor pos
+aiclass	movement	kAct2DSetDir	func	0x36cf10	void __thiscall(void* act2D, float dx, float dy, float dz) ret 0xC; sets Action 0x2D ladder dir
+aiclass	movement	kAct2DSetNumRungs	func	0x36cfa0	void __usercall(eax=act2D, cl=u8 numRungs) ret 0; writes [act2D+0x5c]
+aiclass	movement	kPlayerSetLadderGaoKey	func	0x02fa00	void __usercall(ecx=ent+0x2078, eax=const u32* pKey) ret 0; binds [ent+0x2084] for Action 0x2D OnExit unlock
+aiclass	api	ApiOff::kGaoGetDir	offset	0x0410	void __cdecl(void* pGao, float outDir3[3]); reads GAO forward direction vector
+aiclass	api	ApiOff::kGaoGetKey	offset	0x0544	u32 __cdecl(void* pGao); reads GAO resource/object key for ladder NetVar binding
