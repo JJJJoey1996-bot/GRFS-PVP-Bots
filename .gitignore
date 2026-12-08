@@ -1,0 +1,27 @@
+# Build & IDE artifacts
+build_*/
+dist/
+external/
+out/
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+
+# Binaries & debug symbols (never commit compiled plugins or game binaries)
+*.asi
+*.dll
+*.exe
+*.pdb
+*.lib
+*.obj
+*.exp
+*.ilk
+*.idb
+*.ipdb
+*.iobj
+
+# Runtime logs & captures
+*.log
+logs/
+captures/
