@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v0.36.1",
+    [string]$Version = "v0.37.0",
     [string]$GameRoot = ""
 )
 
@@ -67,9 +67,10 @@ Upstream: https://github.com/ThirteenAG/Ultimate-ASI-Loader
 GRFS PvP AI Bots ($Version) — Minimal Package for JDevWebb/cross-com-enhanced
 ================================================================================
 
-WARNING: EARLY ALPHA / DEVELOPER PREVIEW
-- This mod is NOT ready for general players. Single-PC tested only.
+WARNING: ALPHA RELEASE / 2-PC HOST-CLIENT VERIFIED
 - Requires Tom Clancy's Ghost Recon: Future Soldier PC v1.8 (Future Soldier DX11.exe).
+- Host-only install required; unpatched remote human clients receive replicated bots, animations,
+  weapon/head appearance, scoreboard sync, and permanent Secondary Deployment Locations.
 - DX9 is NOT supported. 4GB LAA patch on Future Soldier DX11.exe is strongly recommended.
 
 Installation:
@@ -80,12 +81,16 @@ Installation:
    - plugins\GRFS_PvpBots.ini
 3. Launch Future Soldier DX11.exe.
 
-Notes & Required Settings:
+Key Highlights & Settings ($Version):
+- Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
+- Permanent Secondary Deployment Locations: enabled at match start ([Match] AlwaysEnableSecondarySpawns = true)
+- 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 - Anti-Cheat (PunkBuster): Automatically disabled by GRFS_PvpBots.asi ([General] DisablePunkBuster = true).
 - Multi-Core CPU Deadlock: If Yeti freezes on startup on high-core CPUs, limit game CPU affinity to 4 cores.
 - Controls:
   * F8  = Open/Close Bot Console UI (defaults to English; EN/ZH toggle inside menu)
   * F6  = +1 Enemy Bot | F7 = +1 Ally Bot | Shift+F7 = Respawn Dead Bots | F12 = Fill 6v6
+  * F1  = Write player + bot 3D diagnostic snapshot to GRFS_PvpBots.log (always enabled)
 - See README.md & docs/DEVELOPER_HANDOFF.md in the repository for full technical notes.
 "@ | Set-Content -LiteralPath (Join-Path $MinimalStage "INSTALL_MINIMAL_CROSSCOM.txt") -Encoding UTF8
 
@@ -97,10 +102,10 @@ Copy-Item -LiteralPath $SrcIni   -Destination (Join-Path $ModPackStage "plugins\
 GRFS PvP AI Bots ($Version) — Mod Pack for Ghost-Recon-Future-Soldier-Multiplayer-Fix
 ======================================================================================
 
-WARNING: EARLY ALPHA / DEVELOPER PREVIEW
-- This mod is NOT ready for general players. Single-PC tested only.
+WARNING: ALPHA RELEASE / 2-PC HOST-CLIENT VERIFIED
 - Designed to drop cleanly into JJJJoey1996-bot/Ghost-Recon-Future-Soldier-Multiplayer-Fix
   alongside FutureSoldierFix.asi (never overwrites F5 overlay or existing loader DLLs).
+- Host-only install required; unpatched remote human clients receive replicated bots & Secondary Spawns.
 
 Installation:
 1. Extract into your game root folder (next to Future Soldier DX11.exe).
@@ -108,6 +113,11 @@ Installation:
    - plugins\GRFS_PvpBots.asi
    - plugins\GRFS_PvpBots.ini
 2. Launch Future Soldier DX11.exe.
+
+Key Highlights ($Version):
+- Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
+- Permanent Secondary Deployment Locations: enabled at match start ([Match] AlwaysEnableSecondarySpawns = true)
+- 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 
 Recommended Settings in plugins\FutureSoldierFix.ini (already defaults in patch):
 - [PunkBuster] Disable = true
@@ -117,6 +127,7 @@ Recommended Settings in plugins\FutureSoldierFix.ini (already defaults in patch)
 Controls:
 - F8  = Open/Close Bot Console UI (separate from F5 Cross-Com Console; EN/ZH toggle inside)
 - F6  = +1 Enemy Bot | F7 = +1 Ally Bot | Shift+F7 = Respawn Dead Bots | F12 = Fill 6v6
+- F1  = Write player + bot 3D diagnostic snapshot to GRFS_PvpBots.log (always enabled)
 "@ | Set-Content -LiteralPath (Join-Path $ModPackStage "INSTALL_MULTIPLAYER_FIX.txt") -Encoding UTF8
 
 $MinimalZip = Join-Path $DistDir "GRFS-PvP-Bots-$Version-Minimal-For-CrossComEnhanced.zip"
