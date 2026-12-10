@@ -1,4 +1,5 @@
 #include "probe/pvp_probe.hpp"
+#include "autotest/self_test.hpp"
 #include "bot/bot_controller.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
@@ -66,6 +67,7 @@ using DamageOnHitFn = void (__thiscall*)(void* thisPtr, void* dmgEvent, void* ar
 using ScoreboardSyncFn = void (__stdcall*)(void* scoreMgr, uint32_t peerId);
 using EngineFreeWStrFn = void (__thiscall*)(void* engineApi, void* ptr);
 using OnlineModeUpdateFn = void (__thiscall*)(void* thisPtr);
+using OnlineModeElectHostFn = void (__thiscall*)(void* thisPtr);
 using OnlineModeIsLocalSlotFn = uint32_t (__thiscall*)(void* thisPtr, uint32_t slotIdx);
 using OnlineModeGetSlotsByPeerFn = uint32_t (__thiscall*)(void* thisPtr, uint32_t peerId, int32_t* outSlots, uint32_t isSessionPeerId);
 using SessionRemoveSlotFn = void (__stdcall*)(void* modeObj, uint32_t slotIdx);
@@ -142,6 +144,11 @@ bool                   g_lobbyWeLowered = false;
 int                    g_lobbySignatureOk = -1; // -1=unchecked, 0=mismatch, 1=ok
 bool                   g_lobbyWasInMatch = false;
 bool                   g_lobbySlot0Dumped = false;
+std::atomic<bool>      g_lobbyHasRemoteHuman{false};
+std::atomic<bool>      g_onlineSessionClientSide{false};
+bool                   g_lobbyRemoteDeferLogged = false;
+bool                   g_lobbyRemoteMpLogged = false;
+uint8_t                g_lastPinnedOverridePeer = 0xFFu;
 std::atomic<uint32_t>  g_lobbyClassCycle{0};
 
 std::atomic<bool>      g_onlineModeUpdateHookActive{false};
@@ -153,6 +160,9 @@ std::atomic<uintptr_t> g_origOnlineModeIsLocal{0};
 std::atomic<bool>      g_onlineModeGetSlotsHookActive{false};
 std::atomic<uintptr_t> g_onlineModeGetSlotsSlot{0};
 std::atomic<uintptr_t> g_origOnlineModeGetSlots{0};
+std::atomic<bool>      g_onlineModeElectHostHookActive{false};
+std::atomic<uintptr_t> g_onlineModeElectHostSlot{0};
+std::atomic<uintptr_t> g_origOnlineModeElectHost{0};
 
 // --- Reversible AI_EntityPlayer::vf[18] hook state (guards against local player hijack) ---
 std::atomic<bool>      g_playerVf18HookActive{false};
@@ -179,6 +189,17 @@ std::atomic<bool>      g_playerVf19HookActive{false};
 std::atomic<uintptr_t> g_playerVf19Slot{0};
 std::atomic<uintptr_t> g_origPlayerVf19{0};
 std::atomic<uintptr_t> g_playerVf19AiBase{0};
+
+// --- Reversible AI_EntityPlayer Host replication hooks (fixes ActionList NetVar, post-serialize, and CC flags) ---
+std::atomic<bool>      g_playerActionSyncHookActive{false};
+std::atomic<uintptr_t> g_playerActionSyncSlot{0};
+std::atomic<uintptr_t> g_origPlayerActionSync{0};
+std::atomic<bool>      g_playerPostNetSerHookActive{false};
+std::atomic<uintptr_t> g_playerPostNetSerSlot{0};
+std::atomic<uintptr_t> g_origPlayerPostNetSer{0};
+std::atomic<bool>      g_playerCcUpdateHookActive{false};
+std::atomic<uintptr_t> g_playerCcUpdateSlot{0};
+std::atomic<uintptr_t> g_origPlayerCcUpdate{0};
 
 // --- Reversible cNetPlayer::vf[18] hook state (guards against IS_LOCAL corner-camera lock) ---
 std::atomic<bool>      g_netPlayerVf18HookActive{false};
@@ -229,6 +250,7 @@ struct RecentSpawnPos {
 };
 constexpr size_t kRecentSpawnSlots = 16;
 RecentSpawnPos g_recentSpawns[kRecentSpawnSlots]{};
+uintptr_t      g_lastTeamPickedGrp[3]{};
 size_t         g_recentSpawnCursor = 0;
 
 // --- Bot Registry & Roster/Name/Loadout Hook State ---
@@ -253,11 +275,13 @@ struct BotRecord {
     uint8_t   secondaryWpnElem = 0;
     ULONGLONG deadSinceMs = 0;
     bool      respawnQueued = false;
+    bool      kicked = false;
     bool      hasSessionSlot = false;
     uint8_t   lobbySubIdx = 0;
     bool      wpnLogged = false;
     bool      armedLogged = false;
     bool      vf19Logged = false;
+    bool      replDiagLogged = false;
     wchar_t   name[32]{};
 };
 
@@ -326,6 +350,7 @@ void ClearBotRegistry(uintptr_t newRulesMgr) noexcept {
     BotController::ResetAll();
     ClearSpawnQueue();
     std::memset(g_recentSpawns, 0, sizeof(g_recentSpawns));
+    std::memset(g_lastTeamPickedGrp, 0, sizeof(g_lastTeamPickedGrp));
     g_recentSpawnCursor = 0;
     g_lastSpawnStepMs = 0;
     g_inflightStartMs = 0;
@@ -363,6 +388,7 @@ int RegisterOrUpdateBot(uint32_t userId, uintptr_t netPlayer, uintptr_t entity,
                     g_bots[i].wpnLogged = false;
                     g_bots[i].armedLogged = false;
                     g_bots[i].vf19Logged = false;
+                    g_bots[i].replDiagLogged = false;
                     g_bots[i].deadSinceMs = 0;
                     g_bots[i].respawnQueued = false;
                 }
@@ -408,6 +434,8 @@ int RegisterOrUpdateBot(uint32_t userId, uintptr_t netPlayer, uintptr_t entity,
     r.wpnLogged = false;
     r.armedLogged = false;
     r.vf19Logged = false;
+    r.replDiagLogged = false;
+    r.kicked = false;
     if (explicitName && explicitName[0] != L'\0') {
         std::swprintf(r.name, std::size(r.name), L"%ls", explicitName);
     } else {
@@ -577,6 +605,66 @@ __declspec(noinline) void CallUsercallEsiVoid(uintptr_t fnAddr, uintptr_t entInE
     }
 }
 
+__declspec(noinline) void CallUsercallEaxRet0(uintptr_t fnAddr, uintptr_t argInEax) noexcept {
+    __asm {
+        push ecx
+        push edx
+        mov eax, argInEax
+        mov ecx, fnAddr
+        call ecx
+        pop edx
+        pop ecx
+    }
+}
+
+bool SehCallUsercallEaxRet0(uintptr_t fnAddr, uintptr_t argInEax, uint32_t* outExcCode) noexcept {
+    if (outExcCode) *outExcCode = 0;
+    if (!fnAddr || !argInEax) return false;
+    uint32_t exc = 0;
+    __try {
+        CallUsercallEaxRet0(fnAddr, argInEax);
+        return true;
+    } __except (SehCaptureFilter(GetExceptionInformation(), &exc, nullptr)) {
+        if (outExcCode) *outExcCode = exc;
+        return false;
+    }
+}
+
+void MarkU8NetVarForCreate(uintptr_t entAddr, uintptr_t netVarOff, uint8_t value) noexcept {
+    const uintptr_t nv = entAddr + netVarOff;
+    *reinterpret_cast<uint8_t*>(nv + 0x0Cu) = value;
+    *reinterpret_cast<uint8_t*>(nv + 0x0Du) = value;
+    *reinterpret_cast<uint8_t*>(nv + 0x0Au) |= 0x40u;
+}
+
+bool SehCallPlayerVoidWithLocalFlag(uintptr_t fnAddr, void* entPtr, uint32_t* outExcCode) noexcept {
+    if (outExcCode) *outExcCode = 0;
+    if (!fnAddr || !entPtr) return false;
+
+    const uintptr_t ent = reinterpret_cast<uintptr_t>(entPtr);
+    uint8_t* pFlags = reinterpret_cast<uint8_t*>(ent + Game::EntityOff::kFlags);
+    uint8_t savedFlags = 0;
+    bool forcedLocalBit = false;
+    __try {
+        savedFlags = *pFlags;
+        if ((savedFlags & 0x01u) == 0u) {
+            *pFlags = static_cast<uint8_t>(savedFlags | 0x01u);
+            forcedLocalBit = true;
+        }
+        reinterpret_cast<PlayerVf18Fn>(fnAddr)(entPtr);
+        if (forcedLocalBit) {
+            *pFlags = static_cast<uint8_t>((*pFlags & ~0x01u) | (savedFlags & 0x01u));
+            forcedLocalBit = false;
+        }
+        return true;
+    } __except (SehCaptureFilter(GetExceptionInformation(), outExcCode, nullptr)) {
+        if (forcedLocalBit) {
+            *pFlags = static_cast<uint8_t>((*pFlags & ~0x01u) | (savedFlags & 0x01u));
+        }
+        return false;
+    }
+}
+
 bool SehDestroyGao(uintptr_t aiBase, uintptr_t pGao, uint32_t* outExcCode) noexcept {
     if (outExcCode) *outExcCode = 0;
     if (!aiBase || !pGao) return false;
@@ -708,6 +796,19 @@ bool SehCallOnlineModeUpdate(uintptr_t fnAddr, void* modeObj,
     if (outExcAddr) *outExcAddr = 0;
     __try {
         auto fn = reinterpret_cast<OnlineModeUpdateFn>(fnAddr);
+        fn(modeObj);
+        return true;
+    } __except (SehCaptureFilter(GetExceptionInformation(), outExcCode, outExcAddr)) {
+        return false;
+    }
+}
+
+bool SehCallOnlineModeElectHost(uintptr_t fnAddr, void* modeObj,
+                                uint32_t* outExcCode, uintptr_t* outExcAddr) noexcept {
+    if (outExcCode) *outExcCode = 0;
+    if (outExcAddr) *outExcAddr = 0;
+    __try {
+        auto fn = reinterpret_cast<OnlineModeElectHostFn>(fnAddr);
         fn(modeObj);
         return true;
     } __except (SehCaptureFilter(GetExceptionInformation(), outExcCode, outExcAddr)) {
@@ -1186,10 +1287,10 @@ void __fastcall HookPlayerVf18(void* thisPtr, void* /*edx*/) {
     *reinterpret_cast<uint32_t*>(entAddr + Game::PlayerOff::kTeam) = targetTeam;
 
     if (targetHeadElem != 0xFFu) {
-        *reinterpret_cast<uint8_t*>(entAddr + Game::PlayerOff::kHeadElemIdx) = targetHeadElem;
+        MarkU8NetVarForCreate(entAddr, Game::PlayerOff::kHeadElemNetVar, targetHeadElem);
     }
     if (targetHeadVariant != 0xFFu) {
-        *reinterpret_cast<uint8_t*>(entAddr + Game::PlayerOff::kHeadVariantId) = targetHeadVariant;
+        MarkU8NetVarForCreate(entAddr, Game::PlayerOff::kHeadVariantNetVar, targetHeadVariant);
     }
 
     bool boundRealNetPlayer = false;
@@ -1283,6 +1384,14 @@ void __fastcall HookPlayerVf18(void* thisPtr, void* /*edx*/) {
     Core::SafeRead(entAddr + Game::PlayerOff::kBodySpecId, actualBodySpec32);
     Core::SafeRead(entAddr + Game::PlayerOff::kHeadElemIdx, actualHeadElem);
     Core::SafeRead(entAddr + Game::PlayerOff::kHeadVariantId, actualHeadVar);
+    if (ok) {
+        if (actualHeadElem != 0xFFu) {
+            MarkU8NetVarForCreate(entAddr, Game::PlayerOff::kHeadElemNetVar, actualHeadElem);
+        }
+        if (actualHeadVar != 0xFFu) {
+            MarkU8NetVarForCreate(entAddr, Game::PlayerOff::kHeadVariantNetVar, actualHeadVar);
+        }
+    }
     const uint8_t finalBodySpec = (actualBodySpec32 >= 0x14u && actualBodySpec32 <= 0x1Cu)
         ? static_cast<uint8_t>(actualBodySpec32)
         : targetBodySpec;
@@ -1451,9 +1560,155 @@ void __fastcall HookPlayerVf19(void* thisPtr, void* /*edx*/) {
                           botIdx + 1, static_cast<uint32_t>(entAddr), ok ? 1 : 0, excCode);
         Core::Logger::Flush();
     }
+    if (botIdx < static_cast<int>(kMaxBots) && !g_bots[botIdx].replDiagLogged) {
+        uint8_t flags2C = 0;
+        uint8_t heFlags = 0, heId = 0xFFu, heVal = 0xFFu, heLast = 0xFFu;
+        uint8_t hvFlags = 0, hvId = 0xFFu, hvVal = 0xFFu, hvLast = 0xFFu;
+        Core::SafeRead(entAddr + Game::EntityOff::kFlags, flags2C);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadElemNetVar + 0x0Au, heFlags);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadElemNetVar + 0x0Bu, heId);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadElemNetVar + 0x0Cu, heVal);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadElemNetVar + 0x0Du, heLast);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadVariantNetVar + 0x0Au, hvFlags);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadVariantNetVar + 0x0Bu, hvId);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadVariantNetVar + 0x0Cu, hvVal);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHeadVariantNetVar + 0x0Du, hvLast);
+        if (heId != 0xFFu && (heFlags & 0x30u) != 0u) {
+            g_bots[botIdx].replDiagLogged = true;
+            uint32_t excHe = 0, excHv = 0;
+            if (heVal != 0xFFu) {
+                SehCallUsercallEaxRet0(aiBase + Game::AiRva::kMarkNetVarDirty,
+                                       entAddr + Game::PlayerOff::kHeadElemNetVar, &excHe);
+            }
+            if (hvVal != 0xFFu && hvId != 0xFFu && (hvFlags & 0x30u) != 0u) {
+                SehCallUsercallEaxRet0(aiBase + Game::AiRva::kMarkNetVarDirty,
+                                       entAddr + Game::PlayerOff::kHeadVariantNetVar, &excHv);
+            }
+            uint8_t nmFlags = 0, nmId = 0xFFu, actFlags = 0, actId = 0xFFu;
+            uint32_t actCnt2010 = 0, actCnt204C = 0;
+            Core::SafeRead(entAddr + Game::PlayerOff::kNetMoveVar + 0x0Au, nmFlags);
+            Core::SafeRead(entAddr + Game::PlayerOff::kNetMoveVar + 0x0Bu, nmId);
+            Core::SafeRead(entAddr + Game::PlayerOff::kActionNetVar + 0x0Au, actFlags);
+            Core::SafeRead(entAddr + Game::PlayerOff::kActionNetVar + 0x0Bu, actId);
+            Core::SafeRead(entAddr + Game::PlayerOff::kActionNetVar + 0x10u, actCnt2010);
+            Core::SafeRead(entAddr + Game::PlayerOff::kActionNetVar + 0x4Cu, actCnt204C);
+            Core::Logger::Log("BOT_REPL",
+                              "Bot[%d] ent=0x%08X f2C=0x%02X headElem(id=%u f=0x%02X v=0x%02X last=0x%02X exc=0x%X) "
+                              "headVar(id=%u f=0x%02X v=%u last=%u exc=0x%X) netMove(id=%u f=0x%02X) "
+                              "actList(id=%u f=0x%02X cnt=%u delta=%u)",
+                              botIdx + 1, static_cast<uint32_t>(entAddr), flags2C,
+                              heId, heFlags, heVal, heLast, excHe,
+                              hvId, hvFlags, hvVal, hvLast, excHv,
+                              nmId, nmFlags, actId, actFlags, actCnt2010, actCnt204C);
+            Core::Logger::Flush();
+        }
+    }
     if (!ok && orig) {
         orig(thisPtr);
     }
+}
+
+void __fastcall HookPlayerActionSync(void* thisPtr, void* /*edx*/) {
+    auto orig = reinterpret_cast<PlayerVf18Fn>(g_origPlayerActionSync.load(std::memory_order_acquire));
+    const uintptr_t entAddr = reinterpret_cast<uintptr_t>(thisPtr);
+    if (FindBotByEntity(entAddr) >= 0 && BotController::IsEnabled()) {
+        uint32_t excCode = 0;
+        if (SehCallPlayerVoidWithLocalFlag(reinterpret_cast<uintptr_t>(orig), thisPtr, &excCode)) {
+            return;
+        }
+    }
+    if (orig) orig(thisPtr);
+}
+
+void __fastcall HookPlayerPostNetSerialize(void* thisPtr, void* /*edx*/) {
+    auto orig = reinterpret_cast<PlayerVf18Fn>(g_origPlayerPostNetSer.load(std::memory_order_acquire));
+    const uintptr_t entAddr = reinterpret_cast<uintptr_t>(thisPtr);
+    if (FindBotByEntity(entAddr) >= 0 && BotController::IsEnabled()) {
+        uint32_t excCode = 0;
+        if (SehCallPlayerVoidWithLocalFlag(reinterpret_cast<uintptr_t>(orig), thisPtr, &excCode)) {
+            return;
+        }
+    }
+    if (orig) orig(thisPtr);
+}
+
+void __fastcall HookPlayerCcUpdate(void* thisPtr, void* /*edx*/) {
+    auto orig = reinterpret_cast<PlayerVf18Fn>(g_origPlayerCcUpdate.load(std::memory_order_acquire));
+    const uintptr_t entAddr = reinterpret_cast<uintptr_t>(thisPtr);
+    if (FindBotByEntity(entAddr) >= 0 && BotController::IsEnabled()) {
+        uint32_t fsm = 0;
+        float hp2 = 0.0f;
+        uint16_t hFlags = 0;
+        Core::SafeRead(entAddr + Game::PlayerOff::kWeaponFsmState, fsm);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHealth2, hp2);
+        Core::SafeRead(entAddr + Game::PlayerOff::kHealthFlags, hFlags);
+        if (fsm == 7u && hp2 > 0.0f && (hFlags & 0x02u) != 0u) {
+            uint32_t excCode = 0;
+            if (SehCallPlayerVoidWithLocalFlag(reinterpret_cast<uintptr_t>(orig), thisPtr, &excCode)) {
+                return;
+            }
+        }
+    }
+    if (orig) orig(thisPtr);
+}
+
+bool EnsurePlayerReplHooksInstalled() {
+    bool okAction = EnsureVtableSlotHook(
+        "AI_EntityPlayer::vt[+0x408]",
+        Game::AiRva::kPlayerVtableRva,
+        Game::AiRva::kPlayerActionSyncSlotOff,
+        Game::AiRva::kPlayerActionSync,
+        reinterpret_cast<uintptr_t>(&HookPlayerActionSync),
+        g_playerActionSyncHookActive,
+        g_playerActionSyncSlot,
+        g_origPlayerActionSync);
+    bool okPost = EnsureVtableSlotHook(
+        "AI_EntityPlayer::vt[+0x94]",
+        Game::AiRva::kPlayerVtableRva,
+        Game::AiRva::kPlayerPostNetSerializeSlotOff,
+        Game::AiRva::kPlayerPostNetSerialize,
+        reinterpret_cast<uintptr_t>(&HookPlayerPostNetSerialize),
+        g_playerPostNetSerHookActive,
+        g_playerPostNetSerSlot,
+        g_origPlayerPostNetSer);
+    bool okCc = EnsureVtableSlotHook(
+        "AI_EntityPlayer::vt[+0x3EC]",
+        Game::AiRva::kPlayerVtableRva,
+        Game::AiRva::kPlayerCcUpdateSlotOff,
+        Game::AiRva::kPlayerCcUpdate,
+        reinterpret_cast<uintptr_t>(&HookPlayerCcUpdate),
+        g_playerCcUpdateHookActive,
+        g_playerCcUpdateSlot,
+        g_origPlayerCcUpdate);
+    return okAction && okPost && okCc;
+}
+
+void RemovePlayerReplHooks(const char* reason) {
+    if (g_playerActionSyncHookActive.exchange(false, std::memory_order_acq_rel)) {
+        const uintptr_t slotAddr = g_playerActionSyncSlot.exchange(0, std::memory_order_acq_rel);
+        const uintptr_t origFn = g_origPlayerActionSync.exchange(0, std::memory_order_acq_rel);
+        bool restored = (slotAddr && origFn) &&
+            WritePtrSlot(slotAddr, reinterpret_cast<uintptr_t>(&HookPlayerActionSync), origFn);
+        Core::Logger::Log("HOOK", "AI_EntityPlayer::vt[+0x408] hook removed (%s): restored=%d",
+                          reason, restored ? 1 : 0);
+    }
+    if (g_playerPostNetSerHookActive.exchange(false, std::memory_order_acq_rel)) {
+        const uintptr_t slotAddr = g_playerPostNetSerSlot.exchange(0, std::memory_order_acq_rel);
+        const uintptr_t origFn = g_origPlayerPostNetSer.exchange(0, std::memory_order_acq_rel);
+        bool restored = (slotAddr && origFn) &&
+            WritePtrSlot(slotAddr, reinterpret_cast<uintptr_t>(&HookPlayerPostNetSerialize), origFn);
+        Core::Logger::Log("HOOK", "AI_EntityPlayer::vt[+0x94] hook removed (%s): restored=%d",
+                          reason, restored ? 1 : 0);
+    }
+    if (g_playerCcUpdateHookActive.exchange(false, std::memory_order_acq_rel)) {
+        const uintptr_t slotAddr = g_playerCcUpdateSlot.exchange(0, std::memory_order_acq_rel);
+        const uintptr_t origFn = g_origPlayerCcUpdate.exchange(0, std::memory_order_acq_rel);
+        bool restored = (slotAddr && origFn) &&
+            WritePtrSlot(slotAddr, reinterpret_cast<uintptr_t>(&HookPlayerCcUpdate), origFn);
+        Core::Logger::Log("HOOK", "AI_EntityPlayer::vt[+0x3EC] hook removed (%s): restored=%d",
+                          reason, restored ? 1 : 0);
+    }
+    Core::Logger::Flush();
 }
 
 bool EnsurePlayerVf19HookInstalled() {
@@ -1997,11 +2252,15 @@ void __fastcall HookEngineFreeWString(void* thisPtr, void* /*edx*/, void* ptr) {
     }
 }
 
-bool IsHostedOnlineSessionActive(uintptr_t& outModeObj, uint8_t& outHostPeerId, uint32_t& outSessionCnt) noexcept {
+bool IsOnlineSessionActive(uintptr_t& outModeObj,
+                           uint8_t& outLocalPeerId,
+                           uint8_t& outIsHost,
+                           uint32_t& outSessionCnt) noexcept {
     outModeObj = 0;
-    outHostPeerId = 0;
+    outLocalPeerId = 0;
+    outIsHost = 0;
     outSessionCnt = 0;
-    if (!g_lobbyOnlineHostActive.load(std::memory_order_acquire) || !g_isDx11 || g_exeBase == 0) {
+    if (!g_isDx11 || g_exeBase == 0) {
         return false;
     }
     const uintptr_t relDelta = g_exeBase - Game::Dx11Va::kPreferredBase;
@@ -2010,11 +2269,13 @@ bool IsHostedOnlineSessionActive(uintptr_t& outModeObj, uint8_t& outHostPeerId, 
         return false;
     }
     uintptr_t vt = 0;
-    uint8_t isHost = 0, hostPeer = 0;
+    uint8_t isHost = 0, localPeer = 0, recSize = 0;
     uint32_t sessCnt = 0;
     if (!Core::SafeRead(modeObj, vt) || vt != (relDelta + Game::Dx11Va::kOnlineModeVtable) ||
-        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kIsHost, isHost) || isHost == 0u ||
-        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kLocalPeerId, hostPeer) ||
+        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kRecordSize, recSize) ||
+        recSize != Game::OnlineLobbyOff::kRecordExpectedSize ||
+        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kIsHost, isHost) ||
+        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kLocalPeerId, localPeer) ||
         !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt)) {
         return false;
     }
@@ -2022,9 +2283,49 @@ bool IsHostedOnlineSessionActive(uintptr_t& outModeObj, uint8_t& outHostPeerId, 
         sessCnt = static_cast<uint32_t>(Game::OnlineLobbyOff::kMaxSessionSlots);
     }
     outModeObj = modeObj;
-    outHostPeerId = hostPeer;
+    outLocalPeerId = localPeer;
+    outIsHost = isHost;
     outSessionCnt = sessCnt;
     return true;
+}
+
+bool IsHostedOnlineSessionActive(uintptr_t& outModeObj, uint8_t& outHostPeerId, uint32_t& outSessionCnt) noexcept {
+    outModeObj = 0;
+    outHostPeerId = 0;
+    outSessionCnt = 0;
+    if (!g_lobbyOnlineHostActive.load(std::memory_order_acquire)) {
+        return false;
+    }
+    uint8_t isHost = 0;
+    if (!IsOnlineSessionActive(outModeObj, outHostPeerId, isHost, outSessionCnt) || isHost == 0u) {
+        outModeObj = 0;
+        outHostPeerId = 0;
+        outSessionCnt = 0;
+        return false;
+    }
+    return true;
+}
+
+bool IsInjectedLobbyBotSlotOnMode(uintptr_t modeObj, int32_t slotIdx) noexcept {
+    if (!modeObj || slotIdx < 0) return false;
+    uint32_t sessCnt = 0u;
+    if (!Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt) ||
+        sessCnt > Game::OnlineLobbyOff::kMaxSessionSlots ||
+        static_cast<uint32_t>(slotIdx) >= sessCnt) {
+        return false;
+    }
+    const uintptr_t slotAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                               static_cast<uintptr_t>(slotIdx) * Game::OnlineLobbyOff::kSlotStride;
+    uint8_t slotSub = 0u;
+    if (!Core::SafeRead(slotAddr + Game::SessionSlotOff::kLocalSubIdx, slotSub)) {
+        return false;
+    }
+    if (slotSub >= 1u && slotSub <= kMaxLobbyBotSubIdx) {
+        return true;
+    }
+    char platPrefix[9]{};
+    return Core::SafeReadBytes(slotAddr + Game::SessionSlotOff::kPlatformIdBlob, platPrefix, sizeof(platPrefix)) &&
+           std::memcmp(platPrefix, "GRFS_BOT_", 9) == 0;
 }
 
 bool IsLobbyBotSlotOnHost(int32_t idx) noexcept {
@@ -2117,8 +2418,14 @@ void __cdecl HookApiGetPlayerInfo2E80(int32_t idx, void* outBuf, uint32_t sz) {
 }
 
 uint8_t __cdecl HookApiGetFlag30C8(int32_t idx) {
-    if (FindBotBySessionIdx(idx, g_lastRealSessionCount.load(std::memory_order_acquire)) >= 0 ||
-        IsLobbyBotSlotOnHost(idx)) {
+    if (FindBotBySessionIdx(idx, g_lastRealSessionCount.load(std::memory_order_acquire)) >= 0) {
+        return 0;
+    }
+    uintptr_t modeObj = 0;
+    uint8_t localPeer = 0, isHost = 0;
+    uint32_t sessCnt = 0;
+    if (IsOnlineSessionActive(modeObj, localPeer, isHost, sessCnt) &&
+        IsInjectedLobbyBotSlotOnMode(modeObj, idx)) {
         return 0;
     }
     auto orig = reinterpret_cast<ApiGetPlayerFlag1Fn>(g_origApiGetPlayerFlag30C8.load(std::memory_order_acquire));
@@ -2172,10 +2479,9 @@ uint32_t __cdecl HookApiGetSlotsByPeer(uint32_t peerId, int32_t* outSlots, uint3
     }
     const uint32_t scanMax = (std::min)(count, static_cast<uint32_t>(Game::OnlineLobbyOff::kMaxSessionSlots));
     uintptr_t modeObj = 0;
-    uint8_t hostPeer = 0;
+    uint8_t localPeer = 0, isHost = 0;
     uint32_t sessCnt = 0;
-    if (!IsHostedOnlineSessionActive(modeObj, hostPeer, sessCnt) ||
-        (peerId != 0xFFu && peerId != static_cast<uint32_t>(hostPeer))) {
+    if (!IsOnlineSessionActive(modeObj, localPeer, isHost, sessCnt)) {
         for (uint32_t i = 0u; i < scanMax; ++i) {
             outSlots[i] = tmp[i];
         }
@@ -2184,7 +2490,7 @@ uint32_t __cdecl HookApiGetSlotsByPeer(uint32_t peerId, int32_t* outSlots, uint3
     uint32_t filtered = 0u;
     for (uint32_t i = 0u; i < scanMax; ++i) {
         const int32_t sIdx = tmp[i];
-        if (sIdx >= 0 && !IsLobbyBotSlotOnHost(sIdx)) {
+        if (sIdx >= 0 && !IsInjectedLobbyBotSlotOnMode(modeObj, sIdx)) {
             outSlots[filtered++] = sIdx;
         }
     }
@@ -2346,6 +2652,10 @@ void ResetLobbyBotTracking() noexcept {
     g_lobbySessionCount.store(0, std::memory_order_release);
     g_lobbyHostPeerId.store(0xFFFFFFFFu, std::memory_order_release);
     g_lobbyOnlineHostActive.store(false, std::memory_order_release);
+    g_lobbyHasRemoteHuman.store(false, std::memory_order_release);
+    g_lobbyRemoteDeferLogged = false;
+    g_lobbyRemoteMpLogged = false;
+    g_lastPinnedOverridePeer = 0xFFu;
     g_lobbyWasInMatch = false;
     g_lobbySlot0Dumped = false;
 }
@@ -2589,6 +2899,168 @@ void DumpHostSlot0Diagnostics(uintptr_t modeObj, int hostSlotIdx, uint8_t kind, 
     Core::Logger::Flush();
 }
 
+bool HasRemoteHumanPeerInSession(uintptr_t modeObj, uint8_t hostPeerId, uint32_t sessCnt) noexcept {
+    uint32_t activeMask = 0u;
+    if (Core::SafeRead(modeObj + Game::OnlineLobbyOff::kActiveRemotePeerMask, activeMask)) {
+        const uint32_t selfMask = (hostPeerId < 32u) ? (1u << hostPeerId) : 0u;
+        if ((activeMask & ~selfMask) != 0u) {
+            return true;
+        }
+    }
+    const uint32_t clamped = std::min<uint32_t>(sessCnt, static_cast<uint32_t>(Game::OnlineLobbyOff::kMaxSessionSlots));
+    for (uint32_t i = 0u; i < clamped; ++i) {
+        const uintptr_t slotAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                   static_cast<uintptr_t>(i) * Game::OnlineLobbyOff::kSlotStride;
+        uint8_t p = hostPeerId;
+        if (Core::SafeRead(slotAddr + Game::SessionSlotOff::kPeerId, p) && p != hostPeerId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct RankedHostEntry {
+    uint8_t  peerId = 0u;
+    uint8_t  pad[3]{};
+    uint32_t score = 0u;
+    uint32_t unreach = 0u;
+};
+static_assert(sizeof(RankedHostEntry) == 12);
+
+void PrepareLobbyHostElectionBias(uintptr_t modeObj) noexcept {
+    if (!g_cfg.pinMatchHostToLobbyHost || !modeObj) {
+        return;
+    }
+    if (Core::IsReadableMemory(reinterpret_cast<const void*>(modeObj + Game::OnlineLobbyOff::kExcludeLocalHostFlag), 8u)) {
+        *reinterpret_cast<uint8_t*>(modeObj + Game::OnlineLobbyOff::kExcludeLocalHostFlag) = 0u;
+        *reinterpret_cast<uint8_t*>(modeObj + Game::OnlineLobbyOff::kDemoteHostOnTieFlag) = 0u;
+        *reinterpret_cast<uint32_t*>(modeObj + Game::OnlineLobbyOff::kNonHostScoreBonus) = 0u;
+    }
+}
+
+void EnforceLobbyHostAsMatchHost(uintptr_t modeObj, uint8_t hostPeerId, uintptr_t relDelta) noexcept {
+    if (!g_cfg.pinMatchHostToLobbyHost || !modeObj) {
+        return;
+    }
+    uint8_t elected = 0xFFu;
+    uint32_t rankedCnt = 0u;
+    uintptr_t rankedData = 0u;
+    if (!Core::SafeRead(modeObj + Game::OnlineLobbyOff::kElectedMatchHostPeerId, elected) ||
+        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kRankedHostCount, rankedCnt) ||
+        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kRankedHostData, rankedData)) {
+        return;
+    }
+    if (elected == 0xFFu || elected == hostPeerId) {
+        return;
+    }
+    if (rankedData == 0u || rankedCnt == 0u || rankedCnt > 32u ||
+        !Core::IsReadableMemory(reinterpret_cast<const void*>(rankedData), rankedCnt * sizeof(RankedHostEntry))) {
+        return;
+    }
+
+    RankedHostEntry* entries = reinterpret_cast<RankedHostEntry*>(rankedData);
+    uint32_t maxScore = entries[0].score;
+    int hostIdx = -1;
+    for (uint32_t i = 0u; i < rankedCnt; ++i) {
+        if (entries[i].score > maxScore) {
+            maxScore = entries[i].score;
+        }
+        if (entries[i].peerId == hostPeerId && hostIdx < 0) {
+            hostIdx = static_cast<int>(i);
+        }
+    }
+    if (hostIdx > 0) {
+        const RankedHostEntry tmp = entries[0];
+        entries[0] = entries[hostIdx];
+        entries[hostIdx] = tmp;
+    } else if (hostIdx < 0) {
+        entries[0].peerId = hostPeerId;
+        entries[0].pad[0] = 0u;
+        entries[0].pad[1] = 0u;
+        entries[0].pad[2] = 0u;
+    }
+    const uint32_t pinnedScore = (entries[0].score > maxScore + 100u) ? entries[0].score : (maxScore + 100u);
+    entries[0].score = pinnedScore;
+    entries[0].unreach = 0u;
+
+    *reinterpret_cast<uint8_t*>(modeObj + Game::OnlineLobbyOff::kElectedMatchHostPeerId) = hostPeerId;
+    *reinterpret_cast<uint32_t*>(modeObj + Game::OnlineLobbyOff::kElectedMatchHostScore) = pinnedScore;
+
+    uint8_t pkt[1u + 32u * 5u]{};
+    pkt[0] = static_cast<uint8_t>(rankedCnt);
+    for (uint32_t i = 0u; i < rankedCnt; ++i) {
+        const size_t off = 1u + static_cast<size_t>(i) * 5u;
+        pkt[off] = entries[i].peerId;
+        const uint32_t netScore = _byteswap_ulong(entries[i].score);
+        std::memcpy(&pkt[off + 1u], &netScore, sizeof(uint32_t));
+    }
+    const uint32_t pktLen = 1u + rankedCnt * 5u;
+
+    uint32_t broadcastCount = 0u;
+    uintptr_t rsServer = 0u;
+    if (Core::SafeRead(modeObj + Game::OnlineLobbyOff::kRsServerPtr, rsServer) && rsServer != 0u) {
+        uint8_t inactive = 1u;
+        uint32_t activeMask = 0u;
+        if (Core::SafeRead(rsServer + Game::OnlineLobbyOff::kRsServerInactiveFlag, inactive) && inactive == 0u &&
+            Core::SafeRead(modeObj + Game::OnlineLobbyOff::kActiveRemotePeerMask, activeMask) && activeMask != 0u) {
+            const uintptr_t sendFn = relDelta + Game::Dx11Va::kRsServerSendToConn;
+            for (uint32_t p = 0u; p < 32u; ++p) {
+                if ((activeMask & (1u << p)) == 0u || p == static_cast<uint32_t>(hostPeerId)) {
+                    continue;
+                }
+                uint8_t connIdx = 0u;
+                if (Core::SafeRead(modeObj + Game::OnlineLobbyOff::kPeerToConnIdx + p, connIdx)) {
+                    uint32_t exc = 0u;
+                    uintptr_t excAddr = 0u;
+                    if (SehCallRsServerSendToConn(sendFn, reinterpret_cast<void*>(rsServer),
+                                                  2u, 0x30u, pkt, pktLen, static_cast<uint32_t>(connIdx),
+                                                  &exc, &excAddr)) {
+                        ++broadcastCount;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_lastPinnedOverridePeer != elected || broadcastCount > 0u) {
+        g_lastPinnedOverridePeer = elected;
+        Core::Logger::Log(
+            "NET_HOST",
+            "Pinned Match Host to Lobby Host peer=%u (overrode peer=%u, rankedCnt=%u, score=%u; broadcast msg 0x30 to %u remote peer(s)).",
+            static_cast<unsigned>(hostPeerId), static_cast<unsigned>(elected),
+            rankedCnt, pinnedScore, broadcastCount);
+        Core::Logger::Flush();
+    }
+}
+
+void __fastcall HookOnlineModeElectHost(void* thisPtr, void* /*edx*/) {
+    auto orig = reinterpret_cast<OnlineModeElectHostFn>(g_origOnlineModeElectHost.load(std::memory_order_acquire));
+    const uintptr_t modeObj = reinterpret_cast<uintptr_t>(thisPtr);
+    if (!g_isDx11 || g_exeBase == 0u || modeObj == 0u) {
+        if (orig && thisPtr) SehCallOnlineModeElectHost(reinterpret_cast<uintptr_t>(orig), thisPtr, nullptr, nullptr);
+        return;
+    }
+
+    const uintptr_t relDelta = g_exeBase - Game::Dx11Va::kPreferredBase;
+    uintptr_t vt = 0u;
+    uint8_t isHost = 0u, inMatch = 0u, hostPeerId = 0u;
+    const bool validHost =
+        Core::SafeRead(modeObj, vt) && vt == (relDelta + Game::Dx11Va::kOnlineModeVtable) &&
+        Core::SafeRead(modeObj + Game::OnlineLobbyOff::kIsHost, isHost) && isHost != 0u &&
+        Core::SafeRead(modeObj + Game::OnlineLobbyOff::kInMatch, inMatch) &&
+        Core::SafeRead(modeObj + Game::OnlineLobbyOff::kLocalPeerId, hostPeerId);
+
+    if (validHost) {
+        PrepareLobbyHostElectionBias(modeObj);
+    }
+    if (orig) {
+        SehCallOnlineModeElectHost(reinterpret_cast<uintptr_t>(orig), thisPtr, nullptr, nullptr);
+    }
+    if (validHost && inMatch == 0u) {
+        EnforceLobbyHostAsMatchHost(modeObj, hostPeerId, relDelta);
+    }
+}
+
 void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
     auto orig = reinterpret_cast<OnlineModeUpdateFn>(g_origOnlineModeUpdate.load(std::memory_order_acquire));
     const uintptr_t modeObj = reinterpret_cast<uintptr_t>(thisPtr);
@@ -2609,6 +3081,11 @@ void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
         !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kMaxPlayersCap, maxCap) ||
         !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kRecordSize, recSize) ||
         isHost == 0u) {
+        const bool isClientSession =
+            (vt == (relDelta + Game::Dx11Va::kOnlineModeVtable)) &&
+            (recSize == Game::OnlineLobbyOff::kRecordExpectedSize) &&
+            (isHost == 0u);
+        g_onlineSessionClientSide.store(isClientSession, std::memory_order_release);
         if (g_lobbyTrackedModeObj.load(std::memory_order_acquire) != 0u ||
             g_lobbyOnlineHostActive.load(std::memory_order_acquire)) {
             g_lobbyTrackedModeObj.store(0u, std::memory_order_release);
@@ -2617,6 +3094,7 @@ void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
         if (orig) SehCallOnlineModeUpdate(reinterpret_cast<uintptr_t>(orig), thisPtr, nullptr, nullptr);
         return;
     }
+    g_onlineSessionClientSide.store(false, std::memory_order_release);
 
     if (sessCnt > Game::OnlineLobbyOff::kMaxSessionSlots) {
         sessCnt = static_cast<uint32_t>(Game::OnlineLobbyOff::kMaxSessionSlots);
@@ -2720,8 +3198,11 @@ void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
             const uint32_t rawCap = (maxCap > 0u) ? maxCap : 12u;
             const uint32_t recCap = (recMax >= 2u && recMax <= 16u) ? static_cast<uint32_t>(recMax) : 12u;
             const uint32_t effectiveMax = (std::max)(2u, (std::min)(12u, (std::min)(rawCap, recCap)));
+            const bool hasRemoteHuman = HasRemoteHumanPeerInSession(modeObj, hostPeerId, sessCnt);
+            g_lobbyHasRemoteHuman.store(hasRemoteHuman, std::memory_order_release);
 
-            if (wantE == 0 && wantA == 0) {
+            if (hasRemoteHuman && !g_cfg.allowLobbyBotsInMultiplayer) {
+                uint32_t purged = 0u;
                 for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0; --idx) {
                     const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
                                             static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
@@ -2729,95 +3210,137 @@ void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
                     if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
                         Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
                         p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx) {
-                        RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta);
-                        Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                        if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
+                            ++purged;
+                            Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                        }
                     }
+                }
+                if (!g_lobbyRemoteDeferLogged && (purged > 0u || wantE > 0 || wantA > 0)) {
+                    g_lobbyRemoteDeferLogged = true;
+                    Core::Logger::Log(
+                        "LOBBY_BOT",
+                        "Remote human peer detected; deferred planned bots (E=%d, A=%d, purgedSlots=%u) to in-match spawn for vanilla client compatibility.",
+                        wantE, wantA, purged);
+                    Core::Logger::Flush();
+                    const bool zh = IsUiZh();
+                    wchar_t msg[128]{};
+                    std::swprintf(msg, 128,
+                                  zh ? L"检测到联机客机: Bot 将在进入对局后自动生成 (E:%d / A:%d)"
+                                     : L"Remote client detected: Bots deferred to match start (E:%d / A:%d)",
+                                  wantE, wantA);
+                    BotOverlay::ShowToast(msg, 3500u);
                 }
             } else {
-                const bool hooksReady = (g_rosterHooksActive.load(std::memory_order_acquire) || EnsureRosterHooksInstalled()) &&
-                                        g_onlineModeGetSlotsHookActive.load(std::memory_order_acquire) &&
-                                        g_onlineModeIsLocalHookActive.load(std::memory_order_acquire);
-                // Remove excess enemies (back-to-front)
-                for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && curLobbyE > wantE; --idx) {
-                    const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
-                                            static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
-                    uint8_t p = 0u, s = 0u, tm = 0u;
-                    if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
-                        Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
-                        Core::SafeRead(sAddr + Game::SessionSlotOff::kCustomData2, tm) &&
-                        p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx && tm != hostTeam) {
-                        if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
-                            --curLobbyE;
+                if (!hasRemoteHuman) {
+                    g_lobbyRemoteDeferLogged = false;
+                    g_lobbyRemoteMpLogged = false;
+                } else if (!g_lobbyRemoteMpLogged && (wantE > 0 || wantA > 0)) {
+                    g_lobbyRemoteMpLogged = true;
+                    Core::Logger::Log(
+                        "LOBBY_BOT",
+                        "Remote human peer detected; keeping Lobby Bot slots enabled (E=%d, A=%d; requires GRFS_PvpBots.asi on client).",
+                        wantE, wantA);
+                    Core::Logger::Flush();
+                }
+                if (wantE == 0 && wantA == 0) {
+                    for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0; --idx) {
+                        const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                                static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
+                        uint8_t p = 0u, s = 0u;
+                        if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
+                            p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx) {
+                            RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta);
                             Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
                         }
                     }
-                }
-                // Remove excess allies (back-to-front)
-                for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && curLobbyA > wantA; --idx) {
-                    const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
-                                            static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
-                    uint8_t p = 0u, s = 0u, tm = 0u;
-                    if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
-                        Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
-                        Core::SafeRead(sAddr + Game::SessionSlotOff::kCustomData2, tm) &&
-                        p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx && tm == hostTeam) {
-                        if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
-                            --curLobbyA;
-                            Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                } else {
+                    const bool hooksReady = (g_rosterHooksActive.load(std::memory_order_acquire) || EnsureRosterHooksInstalled()) &&
+                                            g_onlineModeGetSlotsHookActive.load(std::memory_order_acquire) &&
+                                            g_onlineModeIsLocalHookActive.load(std::memory_order_acquire);
+                    // Remove excess enemies (back-to-front)
+                    for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && curLobbyE > wantE; --idx) {
+                        const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                                static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
+                        uint8_t p = 0u, s = 0u, tm = 0u;
+                        if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kCustomData2, tm) &&
+                            p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx && tm != hostTeam) {
+                            if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
+                                --curLobbyE;
+                                Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                            }
+                        }
+                    }
+                    // Remove excess allies (back-to-front)
+                    for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && curLobbyA > wantA; --idx) {
+                        const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                                static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
+                        uint8_t p = 0u, s = 0u, tm = 0u;
+                        if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kCustomData2, tm) &&
+                            p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx && tm == hostTeam) {
+                            if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
+                                --curLobbyA;
+                                Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                            }
+                        }
+                    }
+                    // Yield slots if real humans pushed session count above effectiveMax
+                    for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && sessCnt > effectiveMax; --idx) {
+                        const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                                static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
+                        uint8_t p = 0u, s = 0u;
+                        if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
+                            Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
+                            p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx) {
+                            if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
+                                Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
+                            }
+                        }
+                    }
+                    // Inject needed Bots (requires ApiTable hooks installed so host doesn't treat them as local pads)
+                    if (hooksReady) {
+                        while (curLobbyE < wantE && sessCnt < effectiveMax) {
+                            const uint8_t sub = AllocFreeLobbyBotSubIdx();
+                            if (sub == 0u) break;
+                            const uint8_t cls = static_cast<uint8_t>(g_lobbyClassCycle.fetch_add(1u, std::memory_order_acq_rel) % 3u);
+                            if (!AddLobbySessionBotSlot(modeObj, hostSlotIdx, hostPeerId, sub, enemyTeam, cls, false)) break;
+                            ++curLobbyE;
+                            ++sessCnt;
+                        }
+                        while (curLobbyA < wantA && sessCnt < effectiveMax) {
+                            const uint8_t sub = AllocFreeLobbyBotSubIdx();
+                            if (sub == 0u) break;
+                            const uint8_t cls = static_cast<uint8_t>(g_lobbyClassCycle.fetch_add(1u, std::memory_order_acq_rel) % 3u);
+                            if (!AddLobbySessionBotSlot(modeObj, hostSlotIdx, hostPeerId, sub, hostTeam, cls, false)) break;
+                            ++curLobbyA;
+                            ++sessCnt;
                         }
                     }
                 }
-                // Yield slots if real humans pushed session count above effectiveMax
-                for (int32_t idx = static_cast<int32_t>(sessCnt) - 1; idx >= 0 && sessCnt > effectiveMax; --idx) {
-                    const uintptr_t sAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
-                                            static_cast<uintptr_t>(idx) * Game::OnlineLobbyOff::kSlotStride;
-                    uint8_t p = 0u, s = 0u;
-                    if (Core::SafeRead(sAddr + Game::SessionSlotOff::kPeerId, p) &&
-                        Core::SafeRead(sAddr + Game::SessionSlotOff::kLocalSubIdx, s) &&
-                        p == hostPeerId && s >= 1u && s <= kMaxLobbyBotSubIdx) {
-                        if (RemoveLobbySessionBotSlot(modeObj, static_cast<uint32_t>(idx), relDelta)) {
-                            Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
-                        }
-                    }
-                }
-                // Inject needed Bots (requires ApiTable hooks installed so host doesn't treat them as local pads)
-                if (hooksReady) {
-                    while (curLobbyE < wantE && sessCnt < effectiveMax) {
-                        const uint8_t sub = AllocFreeLobbyBotSubIdx();
-                        if (sub == 0u) break;
-                        const uint8_t cls = static_cast<uint8_t>(g_lobbyClassCycle.fetch_add(1u, std::memory_order_acq_rel) % 3u);
-                        if (!AddLobbySessionBotSlot(modeObj, hostSlotIdx, hostPeerId, sub, enemyTeam, cls, false)) break;
-                        ++curLobbyE;
-                        ++sessCnt;
-                    }
-                    while (curLobbyA < wantA && sessCnt < effectiveMax) {
-                        const uint8_t sub = AllocFreeLobbyBotSubIdx();
-                        if (sub == 0u) break;
-                        const uint8_t cls = static_cast<uint8_t>(g_lobbyClassCycle.fetch_add(1u, std::memory_order_acq_rel) % 3u);
-                        if (!AddLobbySessionBotSlot(modeObj, hostSlotIdx, hostPeerId, sub, hostTeam, cls, false)) break;
-                        ++curLobbyA;
-                        ++sessCnt;
-                    }
-                }
-            }
 
-            // Keep all live lobby bots marked Ready & Synced
-            for (uint32_t i = 0u; i < sessCnt; ++i) {
-                const uintptr_t slotAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
-                                           static_cast<uintptr_t>(i) * Game::OnlineLobbyOff::kSlotStride;
-                uint8_t* slotPtr = reinterpret_cast<uint8_t*>(slotAddr);
-                if (slotPtr[Game::SessionSlotOff::kPeerId] != hostPeerId) continue;
-                const uint8_t s = slotPtr[Game::SessionSlotOff::kLocalSubIdx];
-                if (s < 1u || s > kMaxLobbyBotSubIdx) continue;
-                if (slotPtr[Game::SessionSlotOff::kCustomData1 + 0x20] != 1u ||
-                    slotPtr[Game::SessionSlotOff::kCustomData1 + 0x21] != 1u) {
-                    slotPtr[Game::SessionSlotOff::kCustomData1 + 0x20] = 1u;
-                    slotPtr[Game::SessionSlotOff::kCustomData1 + 0x21] = 1u;
-                    slotPtr[Game::SessionSlotOff::kDirtySyncMask] |= 0x02u;
-                }
-                if (slotPtr[Game::SessionSlotOff::kCustomData2 + 2] != 0u) {
-                    slotPtr[Game::SessionSlotOff::kCustomData2 + 2] = 0u;
-                    slotPtr[Game::SessionSlotOff::kDirtySyncMask] |= 0x04u;
+                // Keep all live lobby bots marked Ready & Synced
+                for (uint32_t i = 0u; i < sessCnt; ++i) {
+                    const uintptr_t slotAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
+                                               static_cast<uintptr_t>(i) * Game::OnlineLobbyOff::kSlotStride;
+                    uint8_t* slotPtr = reinterpret_cast<uint8_t*>(slotAddr);
+                    if (slotPtr[Game::SessionSlotOff::kPeerId] != hostPeerId) continue;
+                    const uint8_t s = slotPtr[Game::SessionSlotOff::kLocalSubIdx];
+                    if (s < 1u || s > kMaxLobbyBotSubIdx) continue;
+                    if (slotPtr[Game::SessionSlotOff::kCustomData1 + 0x20] != 1u ||
+                        slotPtr[Game::SessionSlotOff::kCustomData1 + 0x21] != 1u) {
+                        slotPtr[Game::SessionSlotOff::kCustomData1 + 0x20] = 1u;
+                        slotPtr[Game::SessionSlotOff::kCustomData1 + 0x21] = 1u;
+                        slotPtr[Game::SessionSlotOff::kDirtySyncMask] |= 0x02u;
+                    }
+                    if (slotPtr[Game::SessionSlotOff::kCustomData2 + 2] != 0u) {
+                        slotPtr[Game::SessionSlotOff::kCustomData2 + 2] = 0u;
+                        slotPtr[Game::SessionSlotOff::kDirtySyncMask] |= 0x04u;
+                    }
                 }
             }
         } else if (inMatch != 0u) {
@@ -2847,39 +3370,15 @@ void __fastcall HookOnlineModeUpdate(void* thisPtr, void* /*edx*/) {
     Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt);
     g_lobbySessionCount.store(static_cast<int>(sessCnt), std::memory_order_release);
 
+    PrepareLobbyHostElectionBias(modeObj);
     if (orig) {
         uint32_t exc = 0u;
         uintptr_t excAddr = 0u;
         SehCallOnlineModeUpdate(reinterpret_cast<uintptr_t>(orig), thisPtr, &exc, &excAddr);
     }
-}
-
-bool IsInjectedLobbyBotSlotOnMode(uintptr_t modeObj, int32_t slotIdx) noexcept {
-    if (!modeObj || slotIdx < 0) return false;
-    uint32_t sessCnt = 0u;
-    uint8_t localPeer = 0u;
-    if (!Core::SafeRead(modeObj + Game::OnlineLobbyOff::kSessionPlayerCount, sessCnt) ||
-        !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kLocalPeerId, localPeer) ||
-        sessCnt > Game::OnlineLobbyOff::kMaxSessionSlots ||
-        static_cast<uint32_t>(slotIdx) >= sessCnt) {
-        return false;
+    if (inMatch == 0u) {
+        EnforceLobbyHostAsMatchHost(modeObj, hostPeerId, relDelta);
     }
-    const uintptr_t slotAddr = modeObj + Game::OnlineLobbyOff::kSlotsBase +
-                               static_cast<uintptr_t>(slotIdx) * Game::OnlineLobbyOff::kSlotStride;
-    uint8_t slotPeer = 0u, slotSub = 0u;
-    if (!Core::SafeRead(slotAddr + Game::SessionSlotOff::kPeerId, slotPeer) ||
-        !Core::SafeRead(slotAddr + Game::SessionSlotOff::kLocalSubIdx, slotSub)) {
-        return false;
-    }
-    if (slotPeer != localPeer || slotSub < 1u || slotSub > kMaxLobbyBotSubIdx) {
-        return false;
-    }
-    if ((g_lobbyActiveSubMask.load(std::memory_order_acquire) & (1u << slotSub)) != 0u) {
-        return true;
-    }
-    char platPrefix[9]{};
-    return Core::SafeReadBytes(slotAddr + Game::SessionSlotOff::kPlatformIdBlob, platPrefix, sizeof(platPrefix)) &&
-           std::memcmp(platPrefix, "GRFS_BOT_", 9) == 0;
 }
 
 uint32_t __fastcall HookOnlineModeIsLocalSlot(void* thisPtr, void* /*edx*/, uint32_t slotIdx) {
@@ -2985,7 +3484,15 @@ bool EnsureOnlineModeUpdateHookInstalled() noexcept {
         g_onlineModeGetSlotsHookActive,
         g_onlineModeGetSlotsSlot,
         g_origOnlineModeGetSlots);
-    return okUpd && okIsLocal && okGetSlots;
+    const bool okElectHost = InstallSingleOnlineModeSlotHook(
+        "SES_cl_Manager_LHHM::vt[+0x10C] ElectHost",
+        Game::Dx11Va::kOnlineModeElectHostSlotOff,
+        Game::Dx11Va::kOnlineModeElectHost,
+        reinterpret_cast<uintptr_t>(&HookOnlineModeElectHost),
+        g_onlineModeElectHostHookActive,
+        g_onlineModeElectHostSlot,
+        g_origOnlineModeElectHost);
+    return okUpd && okIsLocal && okGetSlots && okElectHost;
 }
 
 void RemoveOnlineModeUpdateHook(const char* reason) noexcept {
@@ -3004,11 +3511,14 @@ void RemoveOnlineModeUpdateHook(const char* reason) noexcept {
                                   g_origOnlineModeIsLocal, reinterpret_cast<uintptr_t>(&HookOnlineModeIsLocalSlot));
     const bool rGet = restoreSlot(g_onlineModeGetSlotsHookActive, g_onlineModeGetSlotsSlot,
                                   g_origOnlineModeGetSlots, reinterpret_cast<uintptr_t>(&HookOnlineModeGetSlotsByPeer));
-    if (rUpd || rLoc || rGet) {
+    const bool rElect = restoreSlot(g_onlineModeElectHostHookActive, g_onlineModeElectHostSlot,
+                                    g_origOnlineModeElectHost, reinterpret_cast<uintptr_t>(&HookOnlineModeElectHost));
+    if (rUpd || rLoc || rGet || rElect) {
         ResetLobbyBotTracking();
+        g_onlineSessionClientSide.store(false, std::memory_order_release);
         g_lobbyTrackedModeObj.store(0u, std::memory_order_release);
-        Core::Logger::Log("LOBBY_BOT", "SES_cl_Manager_LHHM hooks removed (%s): upd=%d isLocal=%d getSlots=%d",
-                          reason, rUpd ? 1 : 0, rLoc ? 1 : 0, rGet ? 1 : 0);
+        Core::Logger::Log("LOBBY_BOT", "SES_cl_Manager_LHHM hooks removed (%s): upd=%d isLocal=%d getSlots=%d elect=%d",
+                          reason, rUpd ? 1 : 0, rLoc ? 1 : 0, rGet ? 1 : 0, rElect ? 1 : 0);
         Core::Logger::Flush();
     }
 }
@@ -3031,6 +3541,7 @@ bool TryReadGaoPos(uint32_t pGao, float outPos[3]) noexcept {
 }
 
 bool SehCallNativePickPvpSpawnPos(uintptr_t aiBase,
+                                  void* spawnGroup,
                                   uint32_t targetTeam,
                                   uintptr_t* outSp,
                                   uint32_t* outExc) noexcept {
@@ -3040,11 +3551,222 @@ bool SehCallNativePickPvpSpawnPos(uintptr_t aiBase,
     using NativePickSpawnFn = void* (__cdecl*)(void*, uint32_t);
     auto fn = reinterpret_cast<NativePickSpawnFn>(aiBase + Game::AiRva::kNativePickPvpSpawnPos);
     __try {
-        void* sp = fn(nullptr, targetTeam);
+        void* sp = fn(spawnGroup, targetTeam);
         if (outSp) *outSp = reinterpret_cast<uintptr_t>(sp);
         return (sp != nullptr);
     } __except (SehCaptureFilter(GetExceptionInformation(), outExc, nullptr)) {
         return false;
+    }
+}
+
+bool SehCallSpawnGroupSetActive(uintptr_t aiBase,
+                                uintptr_t grp,
+                                uint32_t bActive,
+                                uint32_t* outExc) noexcept {
+    if (outExc) *outExc = 0;
+    if (!aiBase || !grp) return false;
+    using SetActiveFn = void (__thiscall*)(void*, uint32_t);
+    auto fn = reinterpret_cast<SetActiveFn>(aiBase + Game::AiRva::kSpawnGroupSetActive);
+    __try {
+        fn(reinterpret_cast<void*>(grp), bActive);
+        return true;
+    } __except (SehCaptureFilter(GetExceptionInformation(), outExc, nullptr)) {
+        return false;
+    }
+}
+
+void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
+                                     uint32_t rulesMgr,
+                                     uint32_t matchState,
+                                     bool matchIsOnline,
+                                     bool matchIsHostAuth,
+                                     ULONGLONG nowMs) noexcept {
+    if (!g_cfg.alwaysEnableSecondarySpawns || !aiBase || !rulesMgr) return;
+    if (matchIsOnline && !matchIsHostAuth) return;
+    if (matchState < 4u || matchState > 7u) return;
+
+    static uint32_t s_lastRulesMgr = 0u;
+    static ULONGLONG s_lastTickMs = 0ull;
+    static bool s_loggedMapDump = false;
+    static uint32_t s_activationLogsLeft = 16u;
+    if (rulesMgr != s_lastRulesMgr) {
+        s_lastRulesMgr = rulesMgr;
+        s_loggedMapDump = false;
+        s_activationLogsLeft = 16u;
+    }
+    if (s_lastTickMs != 0ull && (nowMs - s_lastTickMs) < 250ull) {
+        return;
+    }
+    s_lastTickMs = nowMs;
+
+    uintptr_t entMgr = 0;
+    if (!Core::SafeRead(aiBase + Game::AiRva::kEntityManagerPtr, entMgr) || !entMgr) {
+        return;
+    }
+    uint32_t grpCount = 0;
+    uintptr_t grpDataPtr = 0;
+    if (!Core::SafeRead(entMgr + Game::EntityMgrOff::kSpawnPosGroupCount, grpCount) ||
+        !Core::SafeRead(entMgr + Game::EntityMgrOff::kSpawnPosGroupData, grpDataPtr) ||
+        grpCount == 0u || !grpDataPtr) {
+        return;
+    }
+    const uint32_t clampedGrps = (std::min)(grpCount, 64u);
+
+    std::vector<uintptr_t> deployUiGaos;
+    uintptr_t deployMgr = ReadAiSingleton(aiBase, Game::AiRva::kDeployLocMgrPtr);
+    if (deployMgr != 0u) {
+        uint32_t mCount = 0;
+        uintptr_t mDataPtr = 0;
+        if (Core::SafeRead(deployMgr + Game::DeployMarkerOff::kMgrCount, mCount) &&
+            Core::SafeRead(deployMgr + Game::DeployMarkerOff::kMgrDataPtr, mDataPtr) &&
+            mCount > 0u && mDataPtr != 0u) {
+            const uint32_t clampedMarkers = (std::min)(mCount, 64u);
+            for (uint32_t m = 0; m < clampedMarkers; ++m) {
+                uintptr_t marker = 0;
+                if (!Core::SafeRead(mDataPtr + m * 4u, marker) || !marker) continue;
+                uint8_t mFlags = 0u;
+                uintptr_t grpGao = 0u;
+                if (Core::SafeRead(marker + Game::EntityOff::kFlags, mFlags) && (mFlags & 0x08u) != 0u &&
+                    Core::SafeRead(marker + Game::DeployMarkerOff::kGroupGaoPtr, grpGao) && grpGao != 0u) {
+                    deployUiGaos.push_back(grpGao);
+                }
+            }
+        }
+    }
+
+    auto isInDeployUi = [&](uintptr_t gao) -> bool {
+        if (!gao) return false;
+        for (uintptr_t uiGao : deployUiGaos) {
+            if (uiGao == gao) return true;
+        }
+        return false;
+    };
+
+    bool anyInitialized = false;
+    for (uint32_t g = 0; g < clampedGrps; ++g) {
+        uintptr_t grp = 0;
+        if (!Core::SafeRead(grpDataPtr + g * 4u, grp) || !grp) continue;
+        uint8_t init160 = 0u;
+        if (Core::SafeRead(grp + Game::SpawnGroupOff::kInitialized, init160) && init160 != 0u) {
+            anyInitialized = true;
+            break;
+        }
+    }
+
+    if (!s_loggedMapDump && matchState >= 6u && anyInitialized) {
+        s_loggedMapDump = true;
+        Core::Logger::Log("SEC_SPAWN", "=== SpawnGroup Map Dump (grps=%u deployMarkers=%zu state=%u) ===",
+                          grpCount, deployUiGaos.size(), matchState);
+        for (uint32_t g = 0; g < clampedGrps; ++g) {
+            uintptr_t grp = 0;
+            if (!Core::SafeRead(grpDataPtr + g * 4u, grp) || !grp) continue;
+            uint8_t flags = 0u, init160 = 0u, defAct = 0u, liveAct = 0u;
+            uint32_t team = 0u;
+            uintptr_t gao = 0u;
+            float gPos[3]{};
+            Core::SafeRead(grp + Game::EntityOff::kFlags, flags);
+            Core::SafeRead(grp + Game::EntityOff::kGao, gao);
+            Core::SafeRead(grp + Game::SpawnGroupOff::kInitialized, init160);
+            Core::SafeRead(grp + Game::SpawnGroupOff::kDefaultActive, defAct);
+            Core::SafeRead(grp + Game::SpawnGroupOff::kActiveNetVal, liveAct);
+            Core::SafeRead(grp + Game::SpawnGroupOff::kTeamId, team);
+            Core::SafeReadBytes(grp + Game::SpawnGroupOff::kPos, gPos, sizeof(gPos));
+            uint32_t childCnt = 0u;
+            for (uint32_t s = 0; s < 20u; ++s) {
+                uintptr_t cGao = 0;
+                if (Core::SafeRead(grp + Game::SpawnGroupOff::kSpawningPosList + s * 4u, cGao) && cGao != 0u) {
+                    ++childCnt;
+                }
+            }
+            Core::Logger::Log(
+                "SEC_SPAWN",
+                "grp[%u]=0x%08X gao=0x%08X flags=0x%02X init=%u def=%u live=%u team=%u inUI=%u pos=(%.1f,%.1f,%.1f) children=%u",
+                g, static_cast<uint32_t>(grp), static_cast<uint32_t>(gao),
+                static_cast<uint32_t>(flags), static_cast<uint32_t>(init160),
+                static_cast<uint32_t>(defAct), static_cast<uint32_t>(liveAct),
+                team, isInDeployUi(gao) ? 1u : 0u,
+                gPos[0], gPos[1], gPos[2], childCnt);
+        }
+        Core::Logger::Flush();
+    }
+
+    for (uint32_t g = 0; g < clampedGrps; ++g) {
+        uintptr_t grp = 0;
+        if (!Core::SafeRead(grpDataPtr + g * 4u, grp) || !grp) continue;
+        uint8_t flags = 0u, init160 = 0u, defAct = 1u, liveAct = 0u;
+        uint32_t team = 0u;
+        uintptr_t gao = 0u;
+        if (!Core::SafeRead(grp + Game::EntityOff::kFlags, flags) ||
+            !Core::SafeRead(grp + Game::EntityOff::kGao, gao) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kInitialized, init160) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kDefaultActive, defAct) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kActiveNetVal, liveAct) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kTeamId, team)) {
+            continue;
+        }
+        if ((flags & 0x08u) == 0u || init160 == 0u || defAct != 0u) {
+            continue;
+        }
+        const bool inUi = isInDeployUi(gao);
+        const bool eligible = (inUi && (team == 0u || team == 1u || team == 2u)) ||
+                              (deployUiGaos.empty() && (team == 1u || team == 2u));
+        if (!eligible || liveAct != 0u) {
+            continue;
+        }
+        uint32_t exc = 0u;
+        SehCallSpawnGroupSetActive(aiBase, grp, 1u, &exc);
+        if (s_activationLogsLeft > 0u) {
+            --s_activationLogsLeft;
+            float gPos[3]{};
+            Core::SafeReadBytes(grp + Game::SpawnGroupOff::kPos, gPos, sizeof(gPos));
+            Core::Logger::Log(
+                "SEC_SPAWN",
+                "Activated secondary deployment grp=0x%08X team=%u inUI=%u pos=(%.1f,%.1f,%.1f) exc=0x%08X",
+                static_cast<uint32_t>(grp), team, inUi ? 1u : 0u, gPos[0], gPos[1], gPos[2], exc);
+            Core::Logger::Flush();
+        }
+    }
+}
+
+void CollectActiveTeamSpawnGroups(uintptr_t aiBase,
+                                  uint32_t targetTeam,
+                                  std::vector<uintptr_t>& outPrimary,
+                                  std::vector<uintptr_t>& outSecondary) noexcept {
+    outPrimary.clear();
+    outSecondary.clear();
+    if (!aiBase || targetTeam == 0u) return;
+    uintptr_t entMgr = 0;
+    if (!Core::SafeRead(aiBase + Game::AiRva::kEntityManagerPtr, entMgr) || !entMgr) {
+        return;
+    }
+    uint32_t grpCount = 0;
+    uint32_t grpDataPtr = 0;
+    if (!Core::SafeRead(entMgr + Game::EntityMgrOff::kSpawnPosGroupCount, grpCount) ||
+        !Core::SafeRead(entMgr + Game::EntityMgrOff::kSpawnPosGroupData, grpDataPtr) ||
+        grpCount == 0u || !grpDataPtr) {
+        return;
+    }
+    const uint32_t clampedGrps = (std::min)(grpCount, 64u);
+    for (uint32_t g = 0; g < clampedGrps; ++g) {
+        uintptr_t grp = 0;
+        if (!Core::SafeRead(grpDataPtr + g * 4u, grp) || !grp) continue;
+        uint8_t flags = 0u;
+        uint8_t liveActive = 0u;
+        uint8_t defaultActive = 1u;
+        uint32_t grpTeam = 0u;
+        if (!Core::SafeRead(grp + Game::EntityOff::kFlags, flags) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kActiveNetVal, liveActive) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kDefaultActive, defaultActive) ||
+            !Core::SafeRead(grp + Game::SpawnGroupOff::kTeamId, grpTeam)) {
+            continue;
+        }
+        if ((flags & 0x08u) != 0u && liveActive != 0u && (grpTeam == targetTeam || grpTeam == 0u)) {
+            if (defaultActive == 0u) {
+                outSecondary.push_back(grp);
+            } else {
+                outPrimary.push_back(grp);
+            }
+        }
     }
 }
 
@@ -3091,7 +3813,8 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
                        float localPos[3],
                        bool hasLocalPos,
                        uint32_t spawnOrdinal,
-                       float outPos[3]) noexcept {
+                       float outPos[3],
+                       int botSlot = -1) noexcept {
     const uint32_t spawnMgr = aiBase ? ReadAiSingleton(aiBase, Game::AiRva::kAiSpawningPosManagerPtr) : 0u;
     if (!spawnMgr) return false;
 
@@ -3158,13 +3881,270 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
         ++g_recentSpawnCursor;
     };
 
+    // Priority 0: Native Primary & Secondary/Anti-Camp Spawn Groups
+    std::vector<std::array<float, 3>> enemies;
+    if (hasLocalPos && localTeam != 0u && localTeam != targetTeam) {
+        enemies.push_back({localPos[0], localPos[1], localPos[2]});
+    }
+    for (uint32_t b = 0; b < botCnt; ++b) {
+        if (!g_bots[b].pGao || !g_bots[b].entity || g_bots[b].team == 0u || g_bots[b].team == targetTeam) continue;
+        float bHp2 = 0.0f;
+        uint16_t bHFlags = 0u;
+        if (!Core::SafeRead(g_bots[b].entity + Game::PlayerOff::kHealth2, bHp2) ||
+            !Core::SafeRead(g_bots[b].entity + Game::PlayerOff::kHealthFlags, bHFlags) ||
+            bHp2 <= 0.0f || (bHFlags & 0x02u) == 0u) {
+            continue;
+        }
+        float ePos[3]{};
+        if (TryReadGaoPos(static_cast<uint32_t>(g_bots[b].pGao), ePos)) {
+            enemies.push_back({ePos[0], ePos[1], ePos[2]});
+        }
+    }
+    auto computeMinEnemyDist = [&](const float p[3]) -> float {
+        float minD = 999.0f;
+        for (const auto& e : enemies) {
+            const float dx = p[0] - e[0];
+            const float dy = p[1] - e[1];
+            const float dz = p[2] - e[2];
+            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < minD) minD = d;
+        }
+        return minD;
+    };
+
+    const uint8_t botPolicy = static_cast<uint8_t>(
+        AutoTest::IsEnabled()
+            ? ((targetTeam == 1u) ? g_cfg.autoTestTeam1Policy : ((targetTeam == 2u) ? g_cfg.autoTestTeam2Policy : 0u))
+            : g_cfg.botAiPolicy);
+    const ULONGLONG nowMs = GetTickCount64();
+
+    std::vector<uintptr_t> primaryGroups;
+    std::vector<uintptr_t> secondaryGroups;
+    CollectActiveTeamSpawnGroups(aiBase, targetTeam, primaryGroups, secondaryGroups);
+    struct GroupSpawnCand {
+        float pos[3]{};
+        uintptr_t grp = 0;
+        bool isSecondary = false;
+        float minAllyClr = 0.0f;
+        float minEnemyDist = 999.0f;
+        BotController::SpawnDangerEval danger{};
+    };
+    std::vector<GroupSpawnCand> groupCands;
+    auto probeGroupList = [&](const std::vector<uintptr_t>& grps, bool isSecondary) {
+        for (uintptr_t grp : grps) {
+            uintptr_t sp = 0;
+            uint32_t exc = 0;
+            if (SehCallNativePickPvpSpawnPos(aiBase, reinterpret_cast<void*>(grp), targetTeam, &sp, &exc) && sp != 0) {
+                float p[3]{};
+                if (Core::SafeReadBytes(sp + Game::SpawnPosOff::kPos, p, sizeof(p)) &&
+                    ValidateSpawnPos(p, localPos, hasLocalPos, true, g_isDx11, g_exeBase)) {
+                    GroupSpawnCand c{};
+                    c.pos[0] = p[0];
+                    c.pos[1] = p[1];
+                    c.pos[2] = p[2];
+                    c.grp = grp;
+                    c.isSecondary = isSecondary;
+                    c.minAllyClr = computeMinClr(p);
+                    c.minEnemyDist = computeMinEnemyDist(p);
+                    c.danger = BotController::EvaluateSpawnCandidate(targetTeam, botPolicy, grp, isSecondary, p, nowMs);
+                    groupCands.push_back(c);
+                }
+            }
+        }
+    };
+    probeGroupList(secondaryGroups, true);
+    probeGroupList(primaryGroups, false);
+
+    if (!groupCands.empty()) {
+        size_t chosenIdx = 0u;
+        bool antiCampRedirect = false;
+        bool rallyWaveUsed = false;
+
+        if (botPolicy < 9u) {
+            std::vector<size_t> safeCands;
+            for (size_t idx = 0; idx < groupCands.size(); ++idx) {
+                if (groupCands[idx].minEnemyDist >= 24.0f) {
+                    safeCands.push_back(idx);
+                }
+            }
+            if (!safeCands.empty()) {
+                if (!g_cfg.alwaysEnableSecondarySpawns) {
+                    std::vector<size_t> safeSec;
+                    for (size_t idx : safeCands) {
+                        if (groupCands[idx].isSecondary) safeSec.push_back(idx);
+                    }
+                    const auto& poolIdx = !safeSec.empty() ? safeSec : safeCands;
+                    std::vector<size_t> clearPool;
+                    for (size_t idx : poolIdx) {
+                        if (groupCands[idx].minAllyClr >= 2.0f) clearPool.push_back(idx);
+                    }
+                    const auto& finalPool = !clearPool.empty() ? clearPool : poolIdx;
+                    chosenIdx = finalPool[spawnOrdinal % finalPool.size()];
+                } else {
+                    std::vector<size_t> clearPool;
+                    for (size_t idx : safeCands) {
+                        if (groupCands[idx].minAllyClr >= 2.0f) clearPool.push_back(idx);
+                    }
+                    const auto& finalPool = !clearPool.empty() ? clearPool : safeCands;
+                    chosenIdx = finalPool[spawnOrdinal % finalPool.size()];
+                }
+            } else {
+                float bestScore = -1e9f;
+                for (size_t idx = 0; idx < groupCands.size(); ++idx) {
+                    const float sc = groupCands[idx].minEnemyDist + std::min(groupCands[idx].minAllyClr, 4.0f) * 1.5f;
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        chosenIdx = idx;
+                    }
+                }
+            }
+        } else if (botPolicy == 9u) {
+            // V9: Death-location & spawn-camp aware spawn selection (preserved for V10 vs V9 A/B)
+            bool anyPrimaryCamped = false;
+            bool teamDisadvantaged = false;
+            for (const auto& c : groupCands) {
+                if (c.danger.primaryBaseCamped) anyPrimaryCamped = true;
+                if (c.danger.teamDisadvantaged) teamDisadvantaged = true;
+                if (!c.isSecondary && (c.minEnemyDist < 30.0f || c.danger.deathHeat >= 0.8f || c.danger.earlyDeathHeat >= 0.5f)) {
+                    anyPrimaryCamped = true;
+                }
+            }
+            const uintptr_t prevTeamGrp = (targetTeam == 1u || targetTeam == 2u) ? g_lastTeamPickedGrp[targetTeam] : 0u;
+            float bestScore = -1e9f;
+            for (size_t idx = 0; idx < groupCands.size(); ++idx) {
+                const auto& c = groupCands[idx];
+                float sc = std::min(c.minEnemyDist, 55.0f) * 1.15f;
+                if (c.minEnemyDist < 22.0f) sc -= 60.0f;
+                if (c.minEnemyDist < 14.0f) sc -= 40.0f;
+                sc -= c.danger.deathHeat * 18.0f + c.danger.earlyDeathHeat * 26.0f;
+                sc += std::min(c.minAllyClr, 5.0f) * 1.2f;
+                if (c.minAllyClr < 2.0f) sc -= 8.0f;
+                if (anyPrimaryCamped || teamDisadvantaged) {
+                    if (c.isSecondary && c.minEnemyDist >= 24.0f && c.danger.earlyDeathHeat < 0.5f) {
+                        sc += 34.0f;
+                    } else if (!c.isSecondary) {
+                        sc -= 28.0f;
+                    }
+                }
+                if (prevTeamGrp != 0u && c.grp != prevTeamGrp) {
+                    sc += 5.0f;
+                }
+                sc += static_cast<float>((idx + spawnOrdinal) % groupCands.size()) * 0.15f;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    chosenIdx = idx;
+                }
+            }
+            const auto& chosen = groupCands[chosenIdx];
+            antiCampRedirect = (chosen.isSecondary && (anyPrimaryCamped || teamDisadvantaged));
+        } else {
+            // V10: Safe-buffer Secondary priority, strict primary camp separation, hot-spawn cooldown, and counter-wave rally
+            bool anyPrimaryCamped = false;
+            bool teamDisadvantaged = false;
+            bool wavePressure = false;
+            for (const auto& c : groupCands) {
+                if (c.danger.primaryBaseCamped) anyPrimaryCamped = true;
+                if (c.danger.teamDisadvantaged) teamDisadvantaged = true;
+                if (c.danger.wavePressureActive) wavePressure = true;
+                if (!c.isSecondary && (c.minEnemyDist < 30.0f || c.danger.deathHeat >= 0.8f || c.danger.earlyDeathHeat >= 0.45f)) {
+                    anyPrimaryCamped = true;
+                }
+            }
+            const uintptr_t prevTeamGrp = (targetTeam == 1u || targetTeam == 2u) ? g_lastTeamPickedGrp[targetTeam] : 0u;
+            auto scoreV10Cand = [&](size_t idx, uintptr_t rallyGrp) -> float {
+                const auto& c = groupCands[idx];
+                float sc = std::min(c.minEnemyDist, 55.0f) * 1.15f;
+                if (c.minEnemyDist >= 32.0f) sc += 18.0f;
+                else if (c.minEnemyDist < 28.0f) sc -= 18.0f;
+                if (c.minEnemyDist < 22.0f) sc -= 60.0f;
+                if (c.minEnemyDist < 14.0f) sc -= 40.0f;
+                sc -= c.danger.deathHeat * 18.0f + c.danger.earlyDeathHeat * 26.0f;
+                if (c.danger.groupOnHotCooldown) sc -= 55.0f;
+                sc += std::min(c.minAllyClr, 5.0f) * 1.2f;
+                if (c.minAllyClr < 2.0f) sc -= 8.0f;
+                if (anyPrimaryCamped || teamDisadvantaged) {
+                    if (c.isSecondary && !c.danger.groupOnHotCooldown &&
+                        c.minEnemyDist >= 30.0f && c.danger.earlyDeathHeat < 0.40f && c.danger.deathHeat < 0.85f) {
+                        sc += 28.0f;
+                    } else if (!c.isSecondary && anyPrimaryCamped) {
+                        sc -= 28.0f;
+                    }
+                }
+                if (rallyGrp != 0u && c.grp == rallyGrp && !c.danger.groupOnHotCooldown && c.minEnemyDist >= 24.0f) {
+                    sc += 24.0f;
+                } else if (prevTeamGrp != 0u && c.grp != prevTeamGrp) {
+                    sc += 5.0f;
+                }
+                sc += static_cast<float>((idx + spawnOrdinal) % groupCands.size()) * 0.15f;
+                return sc;
+            };
+
+            uintptr_t bestSafeSecGrp = 0u;
+            float bestSafeSecScore = -1e9f;
+            for (size_t idx = 0; idx < groupCands.size(); ++idx) {
+                const auto& c = groupCands[idx];
+                if (!c.isSecondary || c.danger.groupOnHotCooldown || c.minEnemyDist < 28.0f || c.danger.earlyDeathHeat >= 0.35f) {
+                    continue;
+                }
+                const float sc = scoreV10Cand(idx, 0u);
+                if (sc > bestSafeSecScore) {
+                    bestSafeSecScore = sc;
+                    bestSafeSecGrp = c.grp;
+                }
+            }
+            const uintptr_t activeRallyGrp = (wavePressure || teamDisadvantaged)
+                ? BotController::TryLatchRallySecondaryGroup(targetTeam, botPolicy, bestSafeSecGrp, nowMs)
+                : 0u;
+
+            float bestScore = -1e9f;
+            for (size_t idx = 0; idx < groupCands.size(); ++idx) {
+                const float sc = scoreV10Cand(idx, activeRallyGrp);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    chosenIdx = idx;
+                }
+            }
+            const auto& chosen = groupCands[chosenIdx];
+            antiCampRedirect = (chosen.isSecondary && (anyPrimaryCamped || teamDisadvantaged));
+            rallyWaveUsed = (activeRallyGrp != 0u && chosen.grp == activeRallyGrp && !chosen.danger.groupOnHotCooldown && chosen.minEnemyDist >= 24.0f);
+        }
+
+        const GroupSpawnCand& picked = groupCands[chosenIdx];
+        if (targetTeam == 1u || targetTeam == 2u) {
+            g_lastTeamPickedGrp[targetTeam] = picked.grp;
+        }
+        outPos[0] = picked.pos[0];
+        outPos[1] = picked.pos[1];
+        outPos[2] = picked.pos[2];
+        applySafeNudge(outPos, picked.minAllyClr);
+        recordRecentSpawn(outPos);
+        BotController::NotifyBotSpawnedAtGroup(botSlot, targetTeam, botPolicy, picked.grp, picked.isSecondary, antiCampRedirect, outPos, nowMs);
+        AutoTest::OnBotSpawnSelected(botSlot, static_cast<uint8_t>(targetTeam), botPolicy, picked.isSecondary, antiCampRedirect, outPos, nowMs);
+        if (antiCampRedirect) {
+            AutoTest::OnTacticalDecision(4u);
+        }
+        if (rallyWaveUsed) {
+            AutoTest::OnTacticalDecision(6u);
+        }
+        Core::Logger::Log(
+            "SPAWN_POS",
+            "src=%s pol=%u grp=0x%08X team=%u cls=%u(%s) picked=(%.2f,%.2f,%.2f) minClr=%.1fm minEnemy=%.1fm heat=%.2f early=%.2f antiCamp=%d",
+            picked.isSecondary ? "native_secondary" : "native_primary",
+            static_cast<uint32_t>(botPolicy),
+            static_cast<uint32_t>(picked.grp), targetTeam,
+            static_cast<uint32_t>(classId), ClassTagAscii(classId),
+            outPos[0], outPos[1], outPos[2], picked.minAllyClr, picked.minEnemyDist,
+            picked.danger.deathHeat, picked.danger.earlyDeathHeat, antiCampRedirect ? 1 : 0);
+        return true;
+    }
+
     // Primary: call native AICLASS spawn selector (refreshes active mode/phase spawn filters + LOS scoring)
     bool hasNativeBackup = false;
     float nativePos[3]{};
     float nativeMinClr = 0.0f;
     uintptr_t nativeSp = 0;
     uint32_t nativeExc = 0;
-    if (SehCallNativePickPvpSpawnPos(aiBase, targetTeam, &nativeSp, &nativeExc) && nativeSp != 0) {
+    if (SehCallNativePickPvpSpawnPos(aiBase, nullptr, targetTeam, &nativeSp, &nativeExc) && nativeSp != 0) {
         if (Core::SafeReadBytes(nativeSp + Game::SpawnPosOff::kPos, nativePos, sizeof(nativePos)) &&
             ValidateSpawnPos(nativePos, localPos, hasLocalPos, true, g_isDx11, g_exeBase)) {
             nativeMinClr = computeMinClr(nativePos);
@@ -4187,7 +5167,8 @@ void ExecuteSpawnBodyOnMainThread(uint32_t explicitTeam = 0u,
                                   uint8_t presetBodyElem = 0u,
                                   uint8_t presetBodySpec = 0u,
                                   uint8_t presetHeadElem = 0xFFu,
-                                  uint8_t presetHeadVar = 0xFFu) {
+                                  uint8_t presetHeadVar = 0xFFu,
+                                  int respawnBotIdx = -1) {
     Core::AiClassRef ai;
     if (!ai) {
         Core::Logger::Log("EXP_F6", "Aborted: AICLASS_PC_F.dll not loaded.");
@@ -4200,6 +5181,10 @@ void ExecuteSpawnBodyOnMainThread(uint32_t explicitTeam = 0u,
         Core::Logger::Log("EXP_F6", "Aborted: failed to install AI_EntityPlayer::vf[18]/vf[19] guard hooks.");
         Core::Logger::Flush();
         return;
+    }
+    if (!EnsurePlayerReplHooksInstalled()) {
+        Core::Logger::Log("EXP_F6", "Warning: failed to install one or more AI_EntityPlayer replication hooks.");
+        Core::Logger::Flush();
     }
     EnsurePlayerLoadoutHookInstalled();
     EnsureRosterHooksInstalled();
@@ -4249,7 +5234,7 @@ void ExecuteSpawnBodyOnMainThread(uint32_t explicitTeam = 0u,
     if (useMapSpawn) {
         float mapPos[3]{};
         if (PickMapSpawnPoint(aiBase, targetTeam, localTeam, targetClass, localPos3, hasLocalPos,
-                              g_botSeq.load(std::memory_order_acquire), mapPos)) {
+                              g_botSeq.load(std::memory_order_acquire), mapPos, respawnBotIdx)) {
             sx = mapPos[0];
             sy = mapPos[1];
             sz = mapPos[2];
@@ -4391,7 +5376,21 @@ void ResolveLocalAndEnemyTeams(uintptr_t aiBase, uint32_t& outLocalTeam, uint32_
         Core::SafeRead(outRulesMgr + Game::NetRulesOff::kPlayerVecCount, npCount);
         Core::SafeRead(outRulesMgr + Game::NetRulesOff::kPlayerVecData, npData);
         if (npCount >= 1 && npData) {
-            Core::SafeRead(npData, outLocalNp);
+            const uint32_t scanMax = std::min<uint32_t>(npCount, 16u);
+            uint32_t firstNp = 0u;
+            for (uint32_t i = 0u; i < scanMax; ++i) {
+                uint32_t np = 0u;
+                if (!Core::SafeRead(npData + i * 4u, np) || !np) continue;
+                if (firstNp == 0u) firstNp = np;
+                uint8_t npFlags = 0u;
+                if (Core::SafeRead(np + 0x2Cu, npFlags) && (npFlags & 0x01u) != 0u) {
+                    outLocalNp = np;
+                    break;
+                }
+            }
+            if (outLocalNp == 0u) {
+                outLocalNp = firstNp;
+            }
         }
         Core::SafeRead(outRulesMgr + Game::NetRulesOff::kLocalTeam, outLocalTeam);
         if (outLocalTeam == 0 && outLocalNp) {
@@ -4408,6 +5407,36 @@ void ResolveLocalAndEnemyTeams(uintptr_t aiBase, uint32_t& outLocalTeam, uint32_
     }
     if (outLocalTeam == 0) outLocalTeam = 2u;
     outEnemyTeam = (outLocalTeam == 2u) ? 1u : 2u;
+}
+
+void ReadMatchHostAuthority(uintptr_t aiBase, bool& outIsOnline, bool& outIsMatchHost, uint16_t& outNetFlags) noexcept {
+    outIsOnline = false;
+    outIsMatchHost = true;
+    outNetFlags = 0u;
+    if (!aiBase) return;
+    const uint32_t netMgr = ReadAiSingleton(aiBase, Game::AiRva::kAiNetworkManagerPtr);
+    if (!netMgr) return;
+    uint16_t flags = 0u;
+    if (!Core::SafeRead(netMgr + Game::AiNetMgrOff::kFlags9E, flags)) return;
+    outNetFlags = flags;
+    outIsOnline = (flags & 0x0010u) != 0u;
+    outIsMatchHost = !outIsOnline || ((flags & 0x0020u) != 0u);
+}
+
+bool IsPassiveClientModeNow() noexcept {
+    if (g_onlineSessionClientSide.load(std::memory_order_acquire)) {
+        return true;
+    }
+    Core::AiClassRef ai;
+    if (ai) {
+        bool isOnline = false, isMatchHost = true;
+        uint16_t netFlags = 0u;
+        ReadMatchHostAuthority(ai.Base(), isOnline, isMatchHost, netFlags);
+        if (isOnline && !isMatchHost) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void ExecuteOneClickBotStep1(uint32_t explicitTeam = 0u, uint8_t explicitClass = 0u, bool useMapSpawn = false,
@@ -4427,10 +5456,23 @@ void ExecuteOneClickBotStep1(uint32_t explicitTeam = 0u, uint8_t explicitClass =
         return;
     }
 
+    bool isOnline = false, isMatchHost = true;
+    uint16_t netFlags = 0u;
+    ReadMatchHostAuthority(aiBase, isOnline, isMatchHost, netFlags);
+    if (isOnline && !isMatchHost) {
+        Core::Logger::Log("EXP_F6", "Aborted: not Match Host (netFlags=0x%04X, bit 0x20=0).", netFlags);
+        Core::Logger::Flush();
+        return;
+    }
+
     if (!EnsureNetPlayerVf18HookInstalled() || !EnsurePlayerVf18HookInstalled() || !EnsurePlayerVf19HookInstalled()) {
         Core::Logger::Log("EXP_F6", "Aborted: failed to install cNetPlayer/Player vf[18]/vf[19] hooks.");
         Core::Logger::Flush();
         return;
+    }
+    if (!EnsurePlayerReplHooksInstalled()) {
+        Core::Logger::Log("EXP_F6", "Warning: failed to install one or more AI_EntityPlayer replication hooks.");
+        Core::Logger::Flush();
     }
     EnsurePlayerLoadoutHookInstalled();
     EnsureRosterHooksInstalled();
@@ -4444,10 +5486,11 @@ void ExecuteOneClickBotStep1(uint32_t explicitTeam = 0u, uint8_t explicitClass =
     const uint32_t peerId = 0xFFu;
     const uintptr_t fnAddr = aiBase + Game::AiRva::kNetRulesOnPlayerJoined;
 
-    Core::Logger::Log("EXP_F6", "=== OneClickBot Step 1 (tid=%lu): team=%u (localTeam=%u) cls=%u(%s) mapSpawn=%d lobbySub=%u uid=0x%X ===",
+    Core::Logger::Log("EXP_F6", "=== OneClickBot Step 1 (tid=%lu): team=%u (localTeam=%u) cls=%u(%s) mapSpawn=%d lobbySub=%u uid=0x%X netFlags=0x%04X matchHost=%d ===",
                       GetCurrentThreadId(), targetTeam, localTeam,
                       static_cast<uint32_t>(targetClass), ClassTagAscii(targetClass), useMapSpawn ? 1 : 0,
-                      static_cast<unsigned>(lobbySubIdx), lobbyUid);
+                      static_cast<unsigned>(lobbySubIdx), lobbyUid,
+                      static_cast<unsigned>(netFlags), isMatchHost ? 1 : 0);
 
     g_netPlayerTargetTeam.store(targetTeam, std::memory_order_release);
     g_netPlayerTargetClass.store(targetClass, std::memory_order_release);
@@ -4532,7 +5575,8 @@ void ExecuteRespawnBotByIdxOnMainThread(int targetIdx, bool useMapSpawn) {
     rec.vf19Logged = false;
     g_pendingNetPlayerForBody.store(rec.netPlayer, std::memory_order_release);
     ExecuteSpawnBodyOnMainThread(rec.team, rec.classId, useMapSpawn,
-                                 savedBodyElem, savedBodySpec, savedHeadElem, savedHeadVar);
+                                 savedBodyElem, savedBodySpec, savedHeadElem, savedHeadVar, targetIdx);
+    AutoTest::OnBotRespawn(static_cast<size_t>(targetIdx));
 }
 
 bool SehWriteU32(uintptr_t addr, uint32_t val) noexcept {
@@ -4604,7 +5648,8 @@ void TickHostedLobbyAutoStart(uintptr_t exeBase) noexcept {
 
     if (!g_onlineModeUpdateHookActive.load(std::memory_order_acquire) ||
         !g_onlineModeIsLocalHookActive.load(std::memory_order_acquire) ||
-        !g_onlineModeGetSlotsHookActive.load(std::memory_order_acquire)) {
+        !g_onlineModeGetSlotsHookActive.load(std::memory_order_acquire) ||
+        !g_onlineModeElectHostHookActive.load(std::memory_order_acquire)) {
         EnsureOnlineModeUpdateHookInstalled();
     }
 
@@ -4612,6 +5657,7 @@ void TickHostedLobbyAutoStart(uintptr_t exeBase) noexcept {
     const uintptr_t modePtrAddr = relDelta + Game::Dx11Va::kNetModeObjPtr;
     const uintptr_t onlineVtAddr = relDelta + Game::Dx11Va::kOnlineModeVtable;
     if (!Core::SafeRead(modePtrAddr, modeObj) || !modeObj) {
+        g_onlineSessionClientSide.store(false, std::memory_order_release);
         g_lobbyInHosted.store(false, std::memory_order_release);
         g_lobbyObjTracked = 0;
         g_lobbyOrigMin = 0;
@@ -4627,6 +5673,7 @@ void TickHostedLobbyAutoStart(uintptr_t exeBase) noexcept {
         recSize != Game::OnlineLobbyOff::kRecordExpectedSize ||
         !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kInMatch, inMatch) ||
         !Core::SafeRead(modeObj + Game::OnlineLobbyOff::kIsHost, isHost)) {
+        g_onlineSessionClientSide.store(false, std::memory_order_release);
         g_lobbyInHosted.store(false, std::memory_order_release);
         g_lobbyObjTracked = 0;
         g_lobbyOrigMin = 0;
@@ -4634,6 +5681,8 @@ void TickHostedLobbyAutoStart(uintptr_t exeBase) noexcept {
         g_lobbyWeLowered = false;
         return;
     }
+
+    g_onlineSessionClientSide.store(isHost == 0u, std::memory_order_release);
 
     const uintptr_t recBase = modeObj + Game::OnlineLobbyOff::kRecord;
     uint8_t started = 1, kind = 0, curMin = 0, curMax = 0;
@@ -4813,7 +5862,16 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         PurgeDroppedWeaponsOnMainThread(aiBase, nowMs);
     }
 
-    // 1. Auto-deploy Menu/Lobby planned roster once when entering active match (after 0.3s settle)
+    bool matchIsOnline = false;
+    bool matchIsHostAuth = true;
+    uint16_t matchNetFlags = 0u;
+    ReadMatchHostAuthority(aiBase, matchIsOnline, matchIsHostAuth, matchNetFlags);
+
+    if (rulesMgr != 0u) {
+        EnforcePermanentSecondarySpawns(aiBase, rulesMgr, matchState, matchIsOnline, matchIsHostAuth, nowMs);
+    }
+
+    // 1. Auto-deploy Menu/Lobby planned roster once when entering active match (after settle delay)
     if (rulesMgr != 0u && matchState == 7u && g_autoDeployedForRulesMgr != rulesMgr) {
         const uint32_t liveLocalEnt = FindLocalPlayerEntity(aiBase);
         uint32_t localFsm = 0u;
@@ -4824,11 +5882,19 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
             if (g_matchReadySinceMs == 0ull) {
                 g_matchReadySinceMs = nowMs;
             }
-            if ((nowMs - g_matchReadySinceMs) >= 300ull) {
+            const ULONGLONG deployDelayMs = g_lobbyHasRemoteHuman.load(std::memory_order_acquire) ? 1500ull : 300ull;
+            if ((nowMs - g_matchReadySinceMs) >= deployDelayMs) {
                 g_autoDeployedForRulesMgr = rulesMgr;
-                if (g_cfg.botAiAutoStart && !BotController::IsEnabled()) {
-                    BotController::SetEnabled(true);
-                }
+                if (matchIsOnline && !matchIsHostAuth) {
+                    Core::Logger::Log(
+                        "PREP_ROSTER",
+                        "Passive Client mode (netFlags=0x%04X, isMatchHost=0): skipping local bot deploy; Host controls bots.",
+                        static_cast<unsigned>(matchNetFlags));
+                    Core::Logger::Flush();
+                } else {
+                    if (g_cfg.botAiAutoStart && !BotController::IsEnabled()) {
+                        BotController::SetEnabled(true);
+                    }
 
                 bool deployedFromSession = false;
                 if (g_lobbyOnlineHostActive.load(std::memory_order_acquire)) {
@@ -4894,7 +5960,13 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
 
                 const int planE = g_plannedEnemyBots.load(std::memory_order_acquire);
                 const int planA = g_plannedAllyBots.load(std::memory_order_acquire);
-                if (!deployedFromSession && (planE > 0 || planA > 0)) {
+                const bool useAutoTestRoster =
+                    !deployedFromSession && (planE == 0 && planA == 0) &&
+                    AutoTest::IsEnabled() && g_cfg.autoTestAutoDeploy &&
+                    (g_cfg.autoTestEnemyBots > 0u || g_cfg.autoTestAllyBots > 0u);
+                const int effPlanE = useAutoTestRoster ? static_cast<int>(g_cfg.autoTestEnemyBots) : planE;
+                const int effPlanA = useAutoTestRoster ? static_cast<int>(g_cfg.autoTestAllyBots) : planA;
+                if (!deployedFromSession && (effPlanE > 0 || effPlanA > 0)) {
                     DisableHostKickersForBots(aiBase, rulesMgr);
                     ResetBotRegistryIfMatchChanged(rulesMgr);
                     const uint32_t cnt = std::min<uint32_t>(g_botCount.load(std::memory_order_acquire), static_cast<uint32_t>(kMaxBots));
@@ -4910,8 +5982,8 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
                             else ++curEnemies;
                         }
                     }
-                    const uint32_t targetE = static_cast<uint32_t>(planE);
-                    const uint32_t targetA = static_cast<uint32_t>(planA);
+                    const uint32_t targetE = static_cast<uint32_t>(effPlanE);
+                    const uint32_t targetA = static_cast<uint32_t>(effPlanA);
                     const uint32_t needE = (targetE > curEnemies) ? (targetE - curEnemies) : 0u;
                     const uint32_t needA = (targetA > curAllies) ? (targetA - curAllies) : 0u;
                     const uint32_t totalAfter = curEnemies + curAllies;
@@ -4951,6 +6023,7 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
                         Core::Logger::Flush();
                     }
                 }
+                }
             }
         }
     } else if (matchState != 7u) {
@@ -4964,7 +6037,14 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         if (liveLocalEnt != 0u) {
             Core::SafeRead(liveLocalEnt + Game::PlayerOff::kWeaponFsmState, localFsm);
         }
-        if (rulesMgr == 0u || liveLocalEnt == 0u || matchState != 7u || localFsm < 6u) {
+        if (matchIsOnline && !matchIsHostAuth) {
+            BotOverlay::ShowToast(IsUiZh() ? L"客机被动模式: 请在主机端操作 Bot"
+                                           : L"Client Passive Mode: Control Bots from Host",
+                                  3000u);
+            Core::Logger::Log("MATCH_6V6", "F12 ignored on passive Client (netFlags=0x%04X, isMatchHost=0).",
+                              static_cast<unsigned>(matchNetFlags));
+            Core::Logger::Flush();
+        } else if (rulesMgr == 0u || liveLocalEnt == 0u || matchState != 7u || localFsm < 6u) {
             Core::Logger::Log("MATCH_6V6", "F12 ignored: match not fully active yet (rules=0x%08X state=%u localEnt=0x%08X localFsm=%u). Wait until you have spawned in-game with weapons ready.",
                               rulesMgr, matchState, liveLocalEnt, localFsm);
             Core::Logger::Flush();
@@ -5024,6 +6104,41 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         }
     }
 
+    // 1c. AutoTest Scenario 2: mid-match asymmetric flip after Team A first terminal hack starts running
+    if (matchState == 7u && rulesMgr != 0u && AutoTest::IsEnabled()) {
+        const uint32_t flipLocalEnt = FindLocalPlayerEntity(aiBase);
+        uint32_t flipLocalFsm = 0u;
+        if (flipLocalEnt != 0u) {
+            Core::SafeRead(flipLocalEnt + Game::PlayerOff::kWeaponFsmState, flipLocalFsm);
+        }
+        if (flipLocalEnt != 0u && flipLocalFsm >= 6u && AutoTest::ShouldTriggerScenario2Flip(localTeam)) {
+            const uint32_t cntFlip = std::min<uint32_t>(g_botCount.load(std::memory_order_acquire), static_cast<uint32_t>(kMaxBots));
+            uint32_t keptA = 0u;
+            uint32_t kickedA = 0u;
+            for (uint32_t i = 0; i < cntFlip; ++i) {
+                BotRecord& r = g_bots[i];
+                if (r.team != localTeam || r.kicked) continue;
+                if (keptA == 0u && r.entity != 0u) {
+                    ++keptA;
+                    continue;
+                }
+                if (kickedA < 4u) {
+                    BotController::PrepareBotRemoval(i, aiBase);
+                    CleanupDeadBotCorpseAndDropsOnMainThread(aiBase, r, static_cast<int>(i));
+                    r.kicked = true;
+                    r.respawnQueued = false;
+                    AutoTest::OnBotKicked(i);
+                    ++kickedA;
+                }
+            }
+            g_pendingAddEnemyCount.fetch_add(5u, std::memory_order_acq_rel);
+            Core::Logger::Log("AUTOTEST",
+                              "OBJ_SCENARIO2_FLIP teamA=%u kept=%u kicked=%u addedTeamB=5",
+                              localTeam, keptA, kickedA);
+            Core::Logger::Flush();
+        }
+    }
+
     // 2. Drain F6/UI (+1 Enemy Bot) and F7/UI (+1 Ally Bot) live reinforcement queues
     const uint32_t reqAddE = g_pendingAddEnemyCount.exchange(0u, std::memory_order_acq_rel);
     const uint32_t reqAddA = g_pendingAddAllyCount.exchange(0u, std::memory_order_acq_rel);
@@ -5033,7 +6148,14 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         if (liveLocalEnt != 0u) {
             Core::SafeRead(liveLocalEnt + Game::PlayerOff::kWeaponFsmState, localFsm);
         }
-        if (rulesMgr == 0u || liveLocalEnt == 0u || matchState != 7u || localFsm < 6u) {
+        if (matchIsOnline && !matchIsHostAuth) {
+            BotOverlay::ShowToast(IsUiZh() ? L"客机被动模式: 请在主机端操作 Bot"
+                                           : L"Client Passive Mode: Control Bots from Host",
+                                  3000u);
+            Core::Logger::Log("EXP_ADD", "+1 Bot ignored on passive Client (netFlags=0x%04X, isMatchHost=0).",
+                              static_cast<unsigned>(matchNetFlags));
+            Core::Logger::Flush();
+        } else if (rulesMgr == 0u || liveLocalEnt == 0u || matchState != 7u || localFsm < 6u) {
             Core::Logger::Log("EXP_ADD", "+1 Bot ignored on tick: match not fully active yet (rules=0x%08X state=%u localEnt=0x%08X localFsm=%u).",
                               rulesMgr, matchState, liveLocalEnt, localFsm);
             Core::Logger::Flush();
@@ -5085,6 +6207,7 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         uint32_t queuedRespawns = 0;
         std::lock_guard<std::mutex> lock(g_spawnQueueMtx);
         for (uint32_t i = 0; i < cnt && g_spawnQueue.size() < 32u; ++i) {
+            if (g_bots[i].kicked) continue;
             if (IsBotRecordDead(g_bots[i]) && !g_bots[i].respawnQueued) {
                 g_bots[i].respawnQueued = true;
                 SpawnJob job{};
@@ -5109,10 +6232,11 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
             const ULONGLONG delayMs = static_cast<ULONGLONG>(g_cfg.botAutoRespawnDelaySec * 1000.0f);
             for (uint32_t i = 0; i < cnt; ++i) {
                 BotRecord& r = g_bots[i];
-                if (!r.netPlayer) continue;
+                if (r.kicked || !r.netPlayer) continue;
                 if (IsBotRecordDead(r)) {
                     if (r.deadSinceMs == 0) {
                         r.deadSinceMs = nowMs;
+                        AutoTest::OnBotDeath(i);
                     } else if (!r.respawnQueued && (nowMs - r.deadSinceMs) >= delayMs) {
                         std::lock_guard<std::mutex> lock(g_spawnQueueMtx);
                         if (g_spawnQueue.size() < 32u) {
@@ -5127,6 +6251,9 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
                         }
                     }
                 } else {
+                    if (r.deadSinceMs != 0) {
+                        AutoTest::OnBotRespawn(i);
+                    }
                     r.deadSinceMs = 0;
                     r.respawnQueued = false;
                 }
@@ -5155,7 +6282,11 @@ void HandleHotkeysAndSpawnQueueOnMainThread(uintptr_t aiBase) {
         if (hasJob) {
             g_lastSpawnStepMs = nowMs;
             if (nextJob.type == SpawnJobType::NewBot) {
-                if (nextJob.lobbySubIdx == 0u && g_lobbyOnlineHostActive.load(std::memory_order_acquire)) {
+                const bool canInjectMatchSessionSlot =
+                    !(g_lobbyHasRemoteHuman.load(std::memory_order_acquire) && !g_cfg.allowLobbyBotsInMultiplayer);
+                if (canInjectMatchSessionSlot &&
+                    nextJob.lobbySubIdx == 0u &&
+                    g_lobbyOnlineHostActive.load(std::memory_order_acquire)) {
                     uintptr_t modeObj = 0u;
                     uint8_t hostPeer = 0u;
                     uint32_t sessCnt = 0u;
@@ -5205,6 +6336,7 @@ void __fastcall HookAiNetTick(void* thisPtr, void* /*edx*/) {
     }
 
     const uint32_t botCnt = std::min<uint32_t>(g_botCount.load(std::memory_order_acquire), static_cast<uint32_t>(kMaxBots));
+    AutoTest::OnMainTick(g_tickLastMatchState, g_tickLastRulesMgr, botCnt);
     const bool recOn = BotController::IsCoverRecEnabled();
     if (aiBase != 0 && (botCnt > 0 || recOn)) {
         const uint32_t liveLocalEnt = FindLocalPlayerEntity(aiBase);
@@ -5859,8 +6991,10 @@ bool IsInActiveLiveMatch(uintptr_t* outAiBase = nullptr,
 void QueryUiSnapshot(BotOverlay::Snapshot* out) noexcept {
     if (!out) return;
     BotOverlay::Snapshot s{};
-    s.inHostedLobby     = g_lobbyInHosted.load(std::memory_order_acquire);
-    s.lobbyKind         = g_lobbyKind.load(std::memory_order_acquire);
+    s.inHostedLobby              = g_lobbyInHosted.load(std::memory_order_acquire);
+    s.isClientPassive            = IsPassiveClientModeNow();
+    s.allowLobbyBotsInMultiplayer = g_cfg.allowLobbyBotsInMultiplayer;
+    s.lobbyKind                  = g_lobbyKind.load(std::memory_order_acquire);
     s.lobbyMin          = g_lobbyMin.load(std::memory_order_acquire);
     s.lobbyMax          = g_lobbyMax.load(std::memory_order_acquire);
     s.lobbySessionCount = g_lobbySessionCount.load(std::memory_order_acquire);
@@ -5918,6 +7052,12 @@ void QueryUiSnapshot(BotOverlay::Snapshot* out) noexcept {
 
 void UiAddEnemyBot() noexcept {
     const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 请在主机端操作 Bot"
+                                 : L"Client Passive Mode: Control Bots from Host",
+                              2800u);
+        return;
+    }
     if (IsInActiveLiveMatch()) {
         if (EnsureAiNetTickHookInstalled()) {
             g_pendingAddEnemyCount.fetch_add(1u, std::memory_order_acq_rel);
@@ -5953,6 +7093,12 @@ void UiAddEnemyBot() noexcept {
 
 void UiAddAllyBot() noexcept {
     const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 请在主机端操作 Bot"
+                                 : L"Client Passive Mode: Control Bots from Host",
+                              2800u);
+        return;
+    }
     if (IsInActiveLiveMatch()) {
         if (EnsureAiNetTickHookInstalled()) {
             g_pendingAddAllyCount.fetch_add(1u, std::memory_order_acq_rel);
@@ -5988,6 +7134,12 @@ void UiAddAllyBot() noexcept {
 
 void UiFill6v6() noexcept {
     const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 请在主机端操作 Bot"
+                                 : L"Client Passive Mode: Control Bots from Host",
+                              2800u);
+        return;
+    }
     if (IsInActiveLiveMatch()) {
         if (EnsureAiNetTickHookInstalled()) {
             g_pendingFill6v6Req.store(true, std::memory_order_release);
@@ -6017,6 +7169,12 @@ void UiFill6v6() noexcept {
 
 void UiClearPlanned() noexcept {
     const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 请在主机端操作 Bot"
+                                 : L"Client Passive Mode: Control Bots from Host",
+                              2800u);
+        return;
+    }
     const bool inLobby = g_lobbyInHosted.load(std::memory_order_acquire);
     g_plannedEnemyBots.store(0, std::memory_order_release);
     g_plannedAllyBots.store(0, std::memory_order_release);
@@ -6030,6 +7188,12 @@ void UiClearPlanned() noexcept {
 
 void UiRespawnDead() noexcept {
     const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 请在主机端操作 Bot"
+                                 : L"Client Passive Mode: Control Bots from Host",
+                              2800u);
+        return;
+    }
     if (IsInActiveLiveMatch() && EnsureAiNetTickHookInstalled()) {
         g_pendingRespawnAllReq.store(true, std::memory_order_release);
         BotOverlay::ShowToast(zh ? L"已队列复活所有已阵亡 Bot" : L"Queued respawn for all dead Bots", 2600u);
@@ -6085,20 +7249,20 @@ void UiCycleSkill(int delta) noexcept {
     g_skillPreset.store(cur, std::memory_order_release);
     const bool zh = IsUiZh();
     if (cur == 0) {
-        g_cfg.botAimSpreadDeg  = 1.65f;
-        g_cfg.botReactionSec   = 0.28f;
+        g_cfg.botAimSpreadDeg  = 1.95f;
+        g_cfg.botReactionSec   = 0.26f;
         g_cfg.botBurstPauseSec = 0.48f;
-        BotOverlay::ShowToast(zh ? L"难度预设: 新兵 (宽松散布)" : L"Skill Preset: Rookie", 2600u);
+        BotOverlay::ShowToast(zh ? L"难度预设: 新兵 (Halo普通散布)" : L"Skill Preset: Rookie", 2600u);
     } else if (cur == 1) {
-        g_cfg.botAimSpreadDeg  = 0.72f;
-        g_cfg.botReactionSec   = 0.14f;
-        g_cfg.botBurstPauseSec = 0.28f;
-        BotOverlay::ShowToast(zh ? L"难度预设: 标准 (均衡)" : L"Skill Preset: Standard", 2600u);
+        g_cfg.botAimSpreadDeg  = 1.35f;
+        g_cfg.botReactionSec   = 0.15f;
+        g_cfg.botBurstPauseSec = 0.36f;
+        BotOverlay::ShowToast(zh ? L"难度预设: 标准 (Halo高难度)" : L"Skill Preset: Standard", 2600u);
     } else {
-        g_cfg.botAimSpreadDeg  = 0.35f;
-        g_cfg.botReactionSec   = 0.08f;
-        g_cfg.botBurstPauseSec = 0.18f;
-        BotOverlay::ShowToast(zh ? L"难度预设: 精锐 (高命中快速反应)" : L"Skill Preset: Veteran", 2600u);
+        g_cfg.botAimSpreadDeg  = 0.85f;
+        g_cfg.botReactionSec   = 0.09f;
+        g_cfg.botBurstPauseSec = 0.22f;
+        BotOverlay::ShowToast(zh ? L"难度预设: 精锐 (Halo传奇)" : L"Skill Preset: Veteran", 2600u);
     }
 }
 
@@ -6161,7 +7325,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     uiBridge.onToggleLanguage       = &UiToggleLanguage;
     BotOverlay::Init(uiBridge);
 
-    Core::Logger::Log("INIT", "GRFS_PvpBots v0.36.1-alpha (Pre-Match Lobby Session Roster Injection + P2P Sync + F8 UI) started. exeBase=0x%08X isDx11=%d",
+    Core::Logger::Log("INIT", "GRFS_PvpBots v0.37.0-alpha (Pre-Match Lobby Session Roster Injection + 2-PC Sync + V10 AI + F8 UI) started. exeBase=0x%08X isDx11=%d",
                       static_cast<uint32_t>(g_exeBase), g_isDx11 ? 1 : 0);
     Core::Logger::Log("INIT", "Hotkeys: F8(Menu)=0x%02X F6(+1Enemy)=0x%02X F7(+1Ally/Shift+F7=Respawn)=0x%02X F12(Fill6v6)=0x%02X DebugHotkeys=%s",
                       g_cfg.uiMenuKey, g_cfg.spawnBodyKey, g_cfg.joinFakePeerKey, g_cfg.fill6v6Key,
@@ -6198,6 +7362,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                 if (g_playerVf19HookActive.load(std::memory_order_acquire)) {
                     RemovePlayerVf19Hook("AICLASS module reload/unload");
                 }
+                RemovePlayerReplHooks("AICLASS module reload/unload");
                 if (g_tickHookActive.load(std::memory_order_acquire)) {
                     RemoveAiNetTickHook("AICLASS module reload/unload");
                 }
@@ -6263,6 +7428,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                     g_tickLastRulesMgr = 0;
                     g_tickLastMatchState = 0;
 
+                    AutoTest::OnAiClassReload();
                     Core::Logger::Log("MOD", "Detected AICLASS same-base reload (vtable restored); reset hook flags.");
                     Core::Logger::Flush();
                 }
@@ -6274,8 +7440,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
                                   ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0);
         const bool dbgKeys      = allowHotkeys && g_cfg.debugHotkeysEnabled;
         const bool curUiMenu    = g_cfg.uiOverlayEnabled && allowHotkeys && ((GetAsyncKeyState(g_cfg.uiMenuKey) & 0x8000) != 0);
-        const bool curRecMark   = allowHotkeys && (BotController::IsCoverRecEnabled() || g_cfg.debugHotkeysEnabled) &&
-                                  ((GetAsyncKeyState(g_cfg.coverRecMarkKey) & 0x8000) != 0);
+        const bool curRecMark   = allowHotkeys && ((GetAsyncKeyState(g_cfg.coverRecMarkKey) & 0x8000) != 0);
         const bool curRecToggle = dbgKeys && ((GetAsyncKeyState(g_cfg.coverRecToggleKey) & 0x8000) != 0);
         const bool curCoverTest = dbgKeys && ((GetAsyncKeyState(g_cfg.coverTestToggleKey) & 0x8000) != 0);
         const bool curBotAi     = dbgKeys && ((GetAsyncKeyState(g_cfg.botAiToggleKey) & 0x8000) != 0);
@@ -6308,6 +7473,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
             if (!g_tickHookActive.load(std::memory_order_acquire)) {
                 EnsureAiNetTickHookInstalled();
             }
+            BotController::RequestDiagMarkDump();
             BotController::RequestCoverRecMark();
             g_objRecMarkReq.fetch_add(1u, std::memory_order_acq_rel);
             Core::Logger::Log("COVER_REC", "Queued USER MARK (F1).");
@@ -6376,41 +7542,99 @@ DWORD WINAPI WorkerProc(LPVOID) {
         if (g_isDx11 && g_exeBase != 0) {
             TickHostedLobbyAutoStart(g_exeBase);
         }
-        if (g_cfg.uiOverlayEnabled && g_isDx11 && g_exeBase != 0 &&
+        if (AutoTest::IsEnabled()) {
+            AutoTest::TryAttachDirectInputInjector();
+            const bool inLobby = g_lobbyInHosted.load(std::memory_order_acquire);
+            const int lobbyInjected = g_lobbyInjectedBotCount.load(std::memory_order_acquire);
+            AutoTest::OnLobbyState(inLobby, lobbyInjected);
+
+            static uintptr_t s_autoTestLobbyObj = 0u;
+            if (!inLobby) {
+                s_autoTestLobbyObj = 0u;
+            } else if (g_cfg.autoTestAutoDeploy && g_lobbyObjTracked != 0u && s_autoTestLobbyObj != g_lobbyObjTracked) {
+                s_autoTestLobbyObj = g_lobbyObjTracked;
+                if (g_plannedEnemyBots.load(std::memory_order_acquire) == 0 &&
+                    g_plannedAllyBots.load(std::memory_order_acquire) == 0 &&
+                    (g_cfg.autoTestEnemyBots > 0u || g_cfg.autoTestAllyBots > 0u)) {
+                    g_plannedEnemyBots.store(static_cast<int>(g_cfg.autoTestEnemyBots), std::memory_order_release);
+                    g_plannedAllyBots.store(static_cast<int>(g_cfg.autoTestAllyBots), std::memory_order_release);
+                    Core::Logger::Log("AUTOTEST",
+                                      "Auto-triggered hosted lobby bot injection: E=%u A=%u (lobbyObj=0x%08X)",
+                                      g_cfg.autoTestEnemyBots, g_cfg.autoTestAllyBots,
+                                      static_cast<uint32_t>(g_lobbyObjTracked));
+                    Core::Logger::Flush();
+                }
+            }
+        }
+        if (AutoTest::IsNullRenderRequested()) {
+            if (g_isDx11 && g_exeBase != 0) {
+                AutoTest::TryAttachNullRender(g_exeBase);
+            }
+        } else if (g_cfg.uiOverlayEnabled && g_isDx11 && g_exeBase != 0 &&
             !BotOverlay::IsAttached() && (now - lastUiAttachMs) >= 250ull) {
             lastUiAttachMs = now;
             if (BotOverlay::TryAttach(g_exeBase) && !uiWelcomeShown) {
                 uiWelcomeShown = true;
                 BotOverlay::ShowToast(
-                    IsUiZh() ? L"GRFS PvP Bots v0.36.1 已就绪  [F8] 控制台  [F6] +1敌方  [F7] +1友方  [F12] 6v6"
-                             : L"GRFS PvP Bots v0.36.1 Ready  [F8] Menu  [F6] +Enemy  [F7] +Ally  [F12] 6v6",
+                    IsUiZh() ? L"GRFS PvP Bots v0.37.0 已就绪  [F8] 控制台  [F6] +1敌方  [F7] +1友方  [F12] 6v6"
+                             : L"GRFS PvP Bots v0.37.0 Ready  [F8] Menu  [F6] +Enemy  [F7] +Ally  [F12] 6v6",
                     4500u);
             }
         }
         const bool needAutoAttachTick =
             BotController::IsCoverRecEnabled() ||
+            (AutoTest::IsEnabled() && g_cfg.autoTestAutoDeploy) ||
             g_lobbyInjectedBotCount.load(std::memory_order_acquire) > 0 ||
             g_plannedEnemyBots.load(std::memory_order_acquire) > 0 ||
             g_plannedAllyBots.load(std::memory_order_acquire) > 0 ||
             g_pendingAddEnemyCount.load(std::memory_order_acquire) > 0u ||
             g_pendingAddAllyCount.load(std::memory_order_acquire) > 0u ||
             g_pendingFill6v6Req.load(std::memory_order_acquire);
+        uint32_t autoTestRulesMgr = 0u;
+        uint32_t autoTestMatchState = 0u;
         if (lastAiBase != 0 && needAutoAttachTick) {
             const uint32_t rulesMgr = ReadAiSingleton(lastAiBase, Game::AiRva::kNetRulesManagerPtr);
+            autoTestRulesMgr = rulesMgr;
             if (rulesMgr != 0u) {
                 DisableHostKickersForBots(lastAiBase, rulesMgr);
+                Core::SafeRead(rulesMgr + Game::NetRulesOff::kMatchState, autoTestMatchState);
                 if (!g_tickHookActive.load(std::memory_order_acquire) && (now - lastAutoRecHookMs) >= 250ull) {
                     lastAutoRecHookMs = now;
-                    uint32_t mState = 0;
-                    if (Core::SafeRead(rulesMgr + Game::NetRulesOff::kMatchState, mState) && mState >= 4u && mState <= 7u) {
+                    if (autoTestMatchState >= 4u && autoTestMatchState <= 7u) {
                         EnsureRosterHooksInstalled();
                         if (EnsureAiNetTickHookInstalled()) {
                             Core::Logger::Log("TICK", "Auto-attached main-thread tick hook on match load (rules=0x%08X, state=%u).",
-                                              rulesMgr, mState);
+                                              rulesMgr, autoTestMatchState);
                             Core::Logger::Flush();
                         }
                     }
                 }
+            }
+        }
+        if (AutoTest::IsEnabled()) {
+            if (lastAiBase != 0 && autoTestRulesMgr == 0u) {
+                autoTestRulesMgr = ReadAiSingleton(lastAiBase, Game::AiRva::kNetRulesManagerPtr);
+                if (autoTestRulesMgr != 0u) {
+                    Core::SafeRead(autoTestRulesMgr + Game::NetRulesOff::kMatchState, autoTestMatchState);
+                }
+            }
+            HWND curHwnd = nullptr;
+            if (g_isDx11 && g_exeBase != 0) {
+                const uintptr_t dxutPtrAddr = (g_exeBase - Game::Dx11Va::kPreferredBase) + Game::Dx11Va::kDxutStatePtr;
+                uintptr_t dxutState = 0;
+                if (Core::SafeRead(dxutPtrAddr, dxutState) && dxutState) {
+                    Core::SafeRead(dxutState + Game::DxutOff::kHwndFocus, curHwnd);
+                }
+            }
+            AutoTest::OnWorkerState(
+                lastAiBase, autoTestRulesMgr, autoTestMatchState,
+                g_botCount.load(std::memory_order_acquire), curHwnd);
+            DWORD exitCode = 0;
+            if (AutoTest::ShouldExitProcess(&exitCode)) {
+                Core::Logger::Log("AUTOTEST", "Exiting process cleanly with code=%lu.", static_cast<unsigned long>(exitCode));
+                Core::Logger::Flush();
+                AutoTest::WriteFinalReport();
+                TerminateProcess(GetCurrentProcess(), exitCode);
             }
         }
         if (g_mon.active && (now - lastMonTick) >= g_cfg.monitorIntervalMs) {
@@ -6436,6 +7660,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     if (g_playerVf19HookActive.load(std::memory_order_acquire)) {
         RemovePlayerVf19Hook("shutdown");
     }
+    RemovePlayerReplHooks("shutdown");
     if (g_tickHookActive.load(std::memory_order_acquire)) {
         RemoveAiNetTickHook("shutdown");
     }
@@ -6549,6 +7774,7 @@ void Init(HMODULE selfModule) {
     BotController::SetCoverRecEnabled(g_cfg.coverRecAutoStart);
 
     Core::Logger::Init(gameRoot + g_cfg.logFile);
+    AutoTest::Init(g_cfg, gameRoot, reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
     if (g_cfg.disablePunkBuster) {
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -6576,6 +7802,7 @@ void Shutdown() {
         g_workerThread = nullptr;
     }
     BotOverlay::Shutdown();
+    AutoTest::Shutdown();
     RemoveOnlineModeUpdateHook("Shutdown fallback");
     RemoveRosterHooks("Shutdown fallback");
     if (g_playerLoadoutHookActive.load(std::memory_order_acquire)) {
@@ -6593,6 +7820,7 @@ void Shutdown() {
     if (g_playerVf19HookActive.load(std::memory_order_acquire)) {
         RemovePlayerVf19Hook("Shutdown fallback");
     }
+    RemovePlayerReplHooks("Shutdown fallback");
     if (g_tickHookActive.load(std::memory_order_acquire)) {
         RemoveAiNetTickHook("Shutdown fallback");
     }
