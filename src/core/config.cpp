@@ -171,7 +171,7 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.matchAllyBots = ReadIniU32(L"Match", L"AllyBots", 5, p);
     if (cfg.matchAllyBots > 11) cfg.matchAllyBots = 11;
     cfg.useMapSpawnPoints = ReadIniBool(L"Match", L"UseMapSpawnPoints", true, p);
-    cfg.alwaysEnableSecondarySpawns = ReadIniBool(L"Match", L"AlwaysEnableSecondarySpawns", true, p);
+    cfg.alwaysEnableSecondarySpawns = ReadIniBool(L"Match", L"AlwaysEnableSecondarySpawns", false, p);
     cfg.botAutoRespawn = ReadIniBool(L"Match", L"AutoRespawn", true, p);
     cfg.botAutoRespawnDelaySec = ReadIniFloat(L"Match", L"AutoRespawnDelaySec", 6.0f, 1.5f, 30.0f, p);
     cfg.disableWeaponDrops = ReadIniBool(L"Match", L"DisableWeaponDrops", false, p);

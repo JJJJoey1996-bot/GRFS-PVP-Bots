@@ -33,7 +33,7 @@ struct Config {
     uint32_t matchEnemyBots = 6;
     uint32_t matchAllyBots = 5;
     bool useMapSpawnPoints = true;
-    bool alwaysEnableSecondarySpawns = true;
+    bool alwaysEnableSecondarySpawns = false;
     bool botAutoRespawn = true;
     float botAutoRespawnDelaySec = 6.0f;
     bool disableWeaponDrops = false;
