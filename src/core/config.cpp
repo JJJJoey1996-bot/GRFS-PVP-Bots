@@ -50,6 +50,37 @@ float ReadIniFloat(const wchar_t* section, const wchar_t* key, float defVal, flo
     return v;
 }
 
+bool TryGetEnvW(const wchar_t* name, std::wstring& outVal) {
+    wchar_t buf[512]{};
+    DWORD n = GetEnvironmentVariableW(name, buf, 512);
+    if (n == 0 || n >= 512) {
+        return false;
+    }
+    outVal.assign(buf, n);
+    return true;
+}
+
+bool ReadEnvBool(const wchar_t* name, bool curVal) {
+    std::wstring s;
+    if (!TryGetEnvW(name, s)) return curVal;
+    for (wchar_t& c : s) c = static_cast<wchar_t>(std::towlower(c));
+    if (s == L"1" || s == L"true" || s == L"yes") return true;
+    if (s == L"0" || s == L"false" || s == L"no") return false;
+    return curVal;
+}
+
+uint32_t ReadEnvU32(const wchar_t* name, uint32_t curVal, uint32_t minVal, uint32_t maxVal) {
+    std::wstring s;
+    if (!TryGetEnvW(name, s) || s.empty()) return curVal;
+    wchar_t* endPtr = nullptr;
+    unsigned long v = std::wcstoul(s.c_str(), &endPtr, 0);
+    if (endPtr == s.c_str()) return curVal;
+    uint32_t u = static_cast<uint32_t>(v);
+    if (u < minVal) u = minVal;
+    if (u > maxVal) u = maxVal;
+    return u;
+}
+
 } // namespace
 
 std::wstring GetModuleDirectory(HMODULE mod) {
@@ -140,6 +171,7 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.matchAllyBots = ReadIniU32(L"Match", L"AllyBots", 5, p);
     if (cfg.matchAllyBots > 11) cfg.matchAllyBots = 11;
     cfg.useMapSpawnPoints = ReadIniBool(L"Match", L"UseMapSpawnPoints", true, p);
+    cfg.alwaysEnableSecondarySpawns = ReadIniBool(L"Match", L"AlwaysEnableSecondarySpawns", true, p);
     cfg.botAutoRespawn = ReadIniBool(L"Match", L"AutoRespawn", true, p);
     cfg.botAutoRespawnDelaySec = ReadIniFloat(L"Match", L"AutoRespawnDelaySec", 6.0f, 1.5f, 30.0f, p);
     cfg.disableWeaponDrops = ReadIniBool(L"Match", L"DisableWeaponDrops", false, p);
@@ -183,6 +215,8 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.botUseNavMesh = ReadIniBool(L"BotAI", L"UseNavMesh", true, p);
     cfg.botUseCover = ReadIniBool(L"BotAI", L"UseCover", true, p);
     cfg.botAllowPatrol = ReadIniBool(L"BotAI", L"AllowPatrol", true, p);
+    cfg.botAiPolicy = ReadIniU32(L"BotAI", L"AiPolicy", 10, p);
+    if (cfg.botAiPolicy > 10) cfg.botAiPolicy = 10;
     uint32_t uiMenu = ReadIniU32(L"BotAI", L"MenuToggleKey", VK_F8, p);
     if (uiMenu == 0u || uiMenu == VK_F5) {
         uiMenu = VK_F8;
@@ -190,6 +224,8 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.uiMenuKey = static_cast<int>(uiMenu);
     cfg.uiOverlayEnabled = ReadIniBool(L"BotAI", L"OverlayEnabled", true, p);
     cfg.autoLowerLobbyMinPlayers = ReadIniBool(L"BotAI", L"AutoLowerLobbyMinPlayers", false, p);
+    cfg.allowLobbyBotsInMultiplayer = ReadIniBool(L"BotAI", L"AllowLobbyBotsInMultiplayer", true, p);
+    cfg.pinMatchHostToLobbyHost = ReadIniBool(L"BotAI", L"PinMatchHostToLobbyHost", true, p);
 
     wchar_t langBuf[32]{};
     GetPrivateProfileStringW(L"BotAI", L"UiLanguage", L"", langBuf, 32, p);
@@ -206,6 +242,61 @@ Config LoadConfig(const std::wstring& iniPath) {
     } else {
         cfg.uiLanguage = 0;
     }
+
+    // [AutoTest] (always defaults to OFF so player testing is completely unaffected)
+    cfg.autoTestEnabled = ReadIniBool(L"AutoTest", L"Enabled", false, p);
+    cfg.autoTestNullRender = ReadIniBool(L"AutoTest", L"NullRender", false, p);
+    cfg.autoTestAutoDeploy = ReadIniBool(L"AutoTest", L"AutoDeploy", true, p);
+    cfg.autoTestExitOnFinish = ReadIniBool(L"AutoTest", L"ExitOnFinish", false, p);
+    cfg.autoTestEnemyBots = ReadIniU32(L"AutoTest", L"EnemyBots", 6, p);
+    if (cfg.autoTestEnemyBots > 12) cfg.autoTestEnemyBots = 12;
+    cfg.autoTestAllyBots = ReadIniU32(L"AutoTest", L"AllyBots", 5, p);
+    if (cfg.autoTestAllyBots > 11) cfg.autoTestAllyBots = 11;
+    cfg.autoTestDurationSec = ReadIniU32(L"AutoTest", L"DurationSec", 90, p);
+    if (cfg.autoTestDurationSec < 10) cfg.autoTestDurationSec = 10;
+    if (cfg.autoTestDurationSec > 3600) cfg.autoTestDurationSec = 3600;
+    cfg.autoTestStartupTimeoutSec = ReadIniU32(L"AutoTest", L"StartupTimeoutSec", 180, p);
+    if (cfg.autoTestStartupTimeoutSec < 15) cfg.autoTestStartupTimeoutSec = 15;
+    if (cfg.autoTestStartupTimeoutSec > 1800) cfg.autoTestStartupTimeoutSec = 1800;
+    cfg.autoTestWatchdogStallMs = ReadIniU32(L"AutoTest", L"WatchdogStallMs", 8000, p);
+    if (cfg.autoTestWatchdogStallMs < 2000) cfg.autoTestWatchdogStallMs = 2000;
+    if (cfg.autoTestWatchdogStallMs > 60000) cfg.autoTestWatchdogStallMs = 60000;
+
+    cfg.autoTestSpinWindowSec = ReadIniFloat(L"AutoTest", L"SpinWindowSec", 5.0f, 2.0f, 15.0f, p);
+    cfg.autoTestSpinMinPathM = ReadIniFloat(L"AutoTest", L"SpinMinPathM", 5.0f, 1.0f, 50.0f, p);
+    cfg.autoTestSpinMaxNetM = ReadIniFloat(L"AutoTest", L"SpinMaxNetM", 1.6f, 0.2f, 10.0f, p);
+    cfg.autoTestSpinMaxEff = ReadIniFloat(L"AutoTest", L"SpinMaxEff", 0.22f, 0.05f, 0.8f, p);
+    cfg.autoTestSpinMaxRadiusM = ReadIniFloat(L"AutoTest", L"SpinMaxRadiusM", 2.5f, 0.5f, 15.0f, p);
+    cfg.autoTestStuckMinMoveSec = ReadIniFloat(L"AutoTest", L"StuckMinMoveSec", 4.5f, 1.5f, 20.0f, p);
+    cfg.autoTestStuckMaxPathM = ReadIniFloat(L"AutoTest", L"StuckMaxPathM", 0.85f, 0.05f, 5.0f, p);
+
+    wchar_t repBuf[MAX_PATH]{};
+    GetPrivateProfileStringW(L"AutoTest", L"ReportFile", L"GRFS_AutoTest_Report.json", repBuf, MAX_PATH, p);
+    if (repBuf[0] != L'\0') cfg.autoTestReportFile = repBuf;
+
+    wchar_t liveBuf[MAX_PATH]{};
+    GetPrivateProfileStringW(L"AutoTest", L"LiveStateFile", L"GRFS_AutoTest_LiveState.json", liveBuf, MAX_PATH, p);
+    if (liveBuf[0] != L'\0') cfg.autoTestLiveStateFile = liveBuf;
+
+    // Environment-variable overrides (allows AI orchestrator to run blind tests without altering player INI)
+    cfg.autoTestEnabled = ReadEnvBool(L"GRFS_AUTOTEST", cfg.autoTestEnabled);
+    cfg.autoTestNullRender = ReadEnvBool(L"GRFS_AUTOTEST_NULLRENDER", cfg.autoTestNullRender);
+    cfg.autoTestAutoDeploy = ReadEnvBool(L"GRFS_AUTOTEST_AUTODEPLOY", cfg.autoTestAutoDeploy);
+    cfg.autoTestExitOnFinish = ReadEnvBool(L"GRFS_AUTOTEST_EXIT", cfg.autoTestExitOnFinish);
+    cfg.autoTestEnemyBots = ReadEnvU32(L"GRFS_AUTOTEST_ENEMY_BOTS", cfg.autoTestEnemyBots, 0, 12);
+    cfg.autoTestAllyBots = ReadEnvU32(L"GRFS_AUTOTEST_ALLY_BOTS", cfg.autoTestAllyBots, 0, 11);
+    cfg.autoTestDurationSec = ReadEnvU32(L"GRFS_AUTOTEST_DURATION_SEC", cfg.autoTestDurationSec, 10, 3600);
+    cfg.autoTestStartupTimeoutSec = ReadEnvU32(L"GRFS_AUTOTEST_STARTUP_TIMEOUT_SEC", cfg.autoTestStartupTimeoutSec, 15, 1800);
+    std::wstring envStr;
+    if (TryGetEnvW(L"GRFS_AUTOTEST_REPORT", envStr) && !envStr.empty()) {
+        cfg.autoTestReportFile = envStr;
+    }
+    if (TryGetEnvW(L"GRFS_AUTOTEST_LIVESTATE", envStr) && !envStr.empty()) {
+        cfg.autoTestLiveStateFile = envStr;
+    }
+    cfg.autoTestTeam1Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM1_POLICY", cfg.botAiPolicy, 0, 10);
+    cfg.autoTestTeam2Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM2_POLICY", cfg.botAiPolicy, 0, 10);
+    cfg.autoTestStopOnObjWin = ReadEnvBool(L"GRFS_AUTOTEST_STOP_ON_OBJ_WIN", cfg.autoTestStopOnObjWin);
 
     return cfg;
 }

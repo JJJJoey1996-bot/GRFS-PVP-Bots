@@ -33,6 +33,7 @@ struct Config {
     uint32_t matchEnemyBots = 6;
     uint32_t matchAllyBots = 5;
     bool useMapSpawnPoints = true;
+    bool alwaysEnableSecondarySpawns = true;
     bool botAutoRespawn = true;
     float botAutoRespawnDelaySec = 6.0f;
     bool disableWeaponDrops = false;
@@ -52,28 +53,54 @@ struct Config {
     float botReloadSec = 2.20f;
     float botAimSpreadDeg = 1.35f;
     bool botUseLosRaycast = true;
-    float botVisionFovDeg = 155.0f;
-    float botReactionSec = 0.15f;
-    float botAimTurnRateDegSec = 320.0f;
-    float botCloseSenseMeters = 7.0f;
+    float botVisionFovDeg = 125.0f;
+    float botReactionSec = 0.28f;
+    float botAimTurnRateDegSec = 210.0f;
+    float botCloseSenseMeters = 2.0f;
     float botHearGunshotMeters = 65.0f;
     float botHearSprintMeters = 18.0f;
     float botHearExploMeters = 75.0f;
     float botAllyShoutMeters = 35.0f;
     float botCoverSuppressSec = 4.0f;
     bool botAllowGrenades = true;
-    float botGrenadeFlushSec = 4.5f;
-    float botGrenadeCooldownSec = 16.0f;
+    float botGrenadeFlushSec = 2.0f;
+    float botGrenadeCooldownSec = 7.5f;
     bool botAllowWeaponSwap = true;
     bool botUseNavMesh = true;
     bool botUseCover = true;
     bool botAllowPatrol = true;
+    uint32_t botAiPolicy = 10; // 0 = V0_Baseline, ..., 8 = V8_CoordinatedObjRiskMemory, 9 = V9_AntiCampFlank, 10 = V10_CounterWaveRally
 
     // Standalone DX11 Bot UI overlay (never bind VK_F5; reserved by FutureSoldierFix)
     int uiMenuKey = VK_F8;
     bool uiOverlayEnabled = true;
     bool autoLowerLobbyMinPlayers = false;
+    bool allowLobbyBotsInMultiplayer = true;
+    bool pinMatchHostToLobbyHost = true;
     int uiLanguage = 0; // 0 = English (default), 1 = Simplified Chinese
+
+    // Automated headless / AI self-testing (OFF by default; activated via env vars or [AutoTest] INI)
+    bool autoTestEnabled = false;
+    bool autoTestNullRender = false;
+    bool autoTestAutoDeploy = true;
+    bool autoTestExitOnFinish = false;
+    uint32_t autoTestEnemyBots = 6;
+    uint32_t autoTestAllyBots = 5;
+    uint32_t autoTestDurationSec = 90;
+    uint32_t autoTestStartupTimeoutSec = 180;
+    uint32_t autoTestWatchdogStallMs = 8000;
+    float autoTestSpinWindowSec = 5.0f;
+    float autoTestSpinMinPathM = 5.0f;
+    float autoTestSpinMaxNetM = 1.6f;
+    float autoTestSpinMaxEff = 0.22f;
+    float autoTestSpinMaxRadiusM = 2.5f;
+    float autoTestStuckMinMoveSec = 4.5f;
+    float autoTestStuckMaxPathM = 0.85f;
+    std::wstring autoTestReportFile = L"GRFS_AutoTest_Report.json";
+    std::wstring autoTestLiveStateFile = L"GRFS_AutoTest_LiveState.json";
+    uint32_t autoTestTeam1Policy = 0;
+    uint32_t autoTestTeam2Policy = 0;
+    bool autoTestStopOnObjWin = false;
 };
 
 Config LoadConfig(const std::wstring& iniPath);
