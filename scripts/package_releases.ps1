@@ -70,7 +70,7 @@ GRFS PvP AI Bots ($Version) — Minimal Package for JDevWebb/cross-com-enhanced
 WARNING: ALPHA RELEASE / 2-PC HOST-CLIENT VERIFIED
 - Requires Tom Clancy's Ghost Recon: Future Soldier PC v1.8 (Future Soldier DX11.exe).
 - Host-only install required; unpatched remote human clients receive replicated bots, animations,
-  weapon/head appearance, scoreboard sync, and permanent Secondary Deployment Locations.
+  weapon/head appearance, scoreboard sync, and optional Secondary Deployment Locations (when toggled ON in F8).
 - DX9 is NOT supported. 4GB LAA patch on Future Soldier DX11.exe is strongly recommended.
 
 Installation:
@@ -83,7 +83,7 @@ Installation:
 
 Key Highlights & Settings ($Version):
 - Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
-- Permanent Secondary Deployment Locations: enabled at match start ([Match] AlwaysEnableSecondarySpawns = true)
+- Secondary Deployment Locations: optional F8 host toggle ([ Default ] stock rules by default / [ ON ] always active; [Match] AlwaysEnableSecondarySpawns = false)
 - 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 - Anti-Cheat (PunkBuster): Automatically disabled by GRFS_PvpBots.asi ([General] DisablePunkBuster = true).
 - Multi-Core CPU Deadlock: If Yeti freezes on startup on high-core CPUs, limit game CPU affinity to 4 cores.
@@ -105,7 +105,7 @@ GRFS PvP AI Bots ($Version) — Mod Pack for Ghost-Recon-Future-Soldier-Multipla
 WARNING: ALPHA RELEASE / 2-PC HOST-CLIENT VERIFIED
 - Designed to drop cleanly into JJJJoey1996-bot/Ghost-Recon-Future-Soldier-Multiplayer-Fix
   alongside FutureSoldierFix.asi (never overwrites F5 overlay or existing loader DLLs).
-- Host-only install required; unpatched remote human clients receive replicated bots & Secondary Spawns.
+- Host-only install required; unpatched remote human clients receive replicated bots & optional Secondary Spawns (when toggled ON in F8).
 
 Installation:
 1. Extract into your game root folder (next to Future Soldier DX11.exe).
@@ -116,7 +116,7 @@ Installation:
 
 Key Highlights ($Version):
 - Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
-- Permanent Secondary Deployment Locations: enabled at match start ([Match] AlwaysEnableSecondarySpawns = true)
+- Secondary Deployment Locations: optional F8 host toggle ([ Default ] stock rules by default / [ ON ] always active; [Match] AlwaysEnableSecondarySpawns = false)
 - 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 
 Recommended Settings in plugins\FutureSoldierFix.ini (already defaults in patch):
