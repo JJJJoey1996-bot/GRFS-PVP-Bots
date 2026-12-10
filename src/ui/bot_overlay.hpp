@@ -5,9 +5,11 @@
 namespace BotOverlay {
 
 struct Snapshot {
-    bool     inMatch             = false;
-    bool     inHostedLobby       = false;
-    uint8_t  lobbyKind           = 0;
+    bool     inMatch                    = false;
+    bool     inHostedLobby              = false;
+    bool     isClientPassive            = false;
+    bool     allowLobbyBotsInMultiplayer = true;
+    uint8_t  lobbyKind                  = 0;
     uint8_t  lobbyMin            = 0;
     uint8_t  lobbyMax            = 0;
     int      lobbySessionCount   = 0;

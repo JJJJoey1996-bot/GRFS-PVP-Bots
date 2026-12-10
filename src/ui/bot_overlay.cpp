@@ -1,5 +1,6 @@
 #include "ui/bot_overlay.hpp"
 
+#include "autotest/self_test.hpp"
 #include "core/logger.hpp"
 #include "core/mem.hpp"
 #include "game/managers.hpp"
@@ -300,6 +301,8 @@ void GetMenuOrigin(int& outX, int& outY) noexcept {
 bool SnapEquals(const Snapshot& a, const Snapshot& b) noexcept {
     return a.inMatch == b.inMatch &&
            a.inHostedLobby == b.inHostedLobby &&
+           a.isClientPassive == b.isClientPassive &&
+           a.allowLobbyBotsInMultiplayer == b.allowLobbyBotsInMultiplayer &&
            a.lobbyKind == b.lobbyKind &&
            a.lobbyMin == b.lobbyMin &&
            a.lobbyMax == b.lobbyMax &&
@@ -653,13 +656,18 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
 
     // Title + status strip
     g_menuCanvas.DrawTextAlpha(20, 12, 340, 26,
-                               zh ? L"GRFS PvP Bots  v0.36.1  [独立控制台]"
-                                  : L"GRFS PvP Bots  v0.36.1  [Standalone Console]",
+                               zh ? L"GRFS PvP Bots  v0.37.0  [独立控制台]"
+                                  : L"GRFS PvP Bots  v0.37.0  [Standalone Console]",
                                g_menuCanvas.fontTitle, 0xFFF2F7FFu);
 
     wchar_t phaseBuf[96]{};
     uint32_t phaseCol = 0xFFFFC857u;
-    if (snap.inMatch) {
+    if (snap.isClientPassive) {
+        std::swprintf(phaseBuf, 96,
+                      zh ? L"状态: 联机客机模式 (防崩溃保护已启用)"
+                         : L"Status: MP Client Mode (Crash-Guard Active)");
+        phaseCol = 0xFF5CE1FFu;
+    } else if (snap.inMatch) {
         std::swprintf(phaseBuf, 96, zh ? L"状态: 实战对局中" : L"Status: In Live Match");
         phaseCol = 0xFF4CD97Bu;
     } else if (snap.inHostedLobby) {
@@ -679,7 +687,11 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     wchar_t statusLine[160]{};
-    if (snap.inMatch) {
+    if (snap.isClientPassive) {
+        std::swprintf(statusLine, 160,
+                      zh ? L"客机被动保护运行中: Bot 由主机端统一添加、显示与控制"
+                         : L"Client passive mode: Crash-guard active; Host controls Bots");
+    } else if (snap.inMatch) {
         std::swprintf(statusLine, 160,
                       zh ? L"敌方存活: %d/%d   友方存活: %d/%d   排队部署: %d   本方队伍: %u"
                          : L"Enemies: %d/%d   Allies: %d/%d   Queued: %d   Your Team: %u",
@@ -687,12 +699,20 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
                       snap.liveAllyAlive, snap.liveAllyTotal,
                       snap.queuedCount, snap.localTeam);
     } else if (snap.inHostedLobby) {
-        std::swprintf(statusLine, 160,
-                      zh ? L"大厅真实注入: %d 名 Bot (敌 %d / 友 %d)   房内人数 %d/%u (满 %u 人自动发车)"
-                         : L"Lobby Bots: %d (E:%d / A:%d)   Players: %d/%u (Starts at %u)",
-                      snap.lobbyInjectedBots, snap.plannedEnemyCount, snap.plannedAllyCount,
-                      snap.lobbySessionCount, static_cast<unsigned>(snap.lobbyMax),
-                      static_cast<unsigned>(snap.lobbyMin));
+        if (snap.lobbyInjectedBots == 0 && (snap.plannedEnemyCount > 0 || snap.plannedAllyCount > 0)) {
+            std::swprintf(statusLine, 160,
+                          zh ? L"联机客机兼容模式: 预配 %d 敌 / %d 友 (开局后自动部署)   房内真人 %d/%u"
+                             : L"MP Client-Safe Mode: Planned E:%d / A:%d (Auto-spawns on match start)   Humans %d/%u",
+                          snap.plannedEnemyCount, snap.plannedAllyCount,
+                          snap.lobbySessionCount, static_cast<unsigned>(snap.lobbyMax));
+        } else {
+            std::swprintf(statusLine, 160,
+                          zh ? L"大厅真实注入: %d 名 Bot (敌 %d / 友 %d)   房内人数 %d/%u (满 %u 人自动发车)"
+                             : L"Lobby Bots: %d (E:%d / A:%d)   Players: %d/%u (Starts at %u)",
+                          snap.lobbyInjectedBots, snap.plannedEnemyCount, snap.plannedAllyCount,
+                          snap.lobbySessionCount, static_cast<unsigned>(snap.lobbyMax),
+                          static_cast<unsigned>(snap.lobbyMin));
+        }
     } else {
         std::swprintf(statusLine, 160,
                       zh ? L"预配阵容: 敌方 +%d   友方 +%d   (进大厅自动注入列表，满人开局)"
@@ -1011,10 +1031,14 @@ HRESULT __stdcall HookedPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flag
     if (sc == g_hookedSwapChain && !g_shuttingDown.load(std::memory_order_acquire)) {
         if (!g_inPresent.exchange(true, std::memory_order_acq_rel)) {
             SehRenderOverlayFrame(sc);
+            if (AutoTest::IsEnabled()) {
+                AutoTest::OnPresent(sc);
+            }
             g_inPresent.store(false, std::memory_order_release);
         }
     }
-    return orig ? orig(sc, syncInterval, flags) : S_OK;
+    const UINT effectiveSync = AutoTest::IsEnabled() ? 0u : syncInterval;
+    return orig ? orig(sc, effectiveSync, flags) : S_OK;
 }
 
 HRESULT __stdcall HookedResizeBuffers(IDXGISwapChain* sc,
