@@ -277,3 +277,16 @@ aiclass	movement	kAct2DSetNumRungs	func	0x36cfa0	void __usercall(eax=act2D, cl=u
 aiclass	movement	kPlayerSetLadderGaoKey	func	0x02fa00	void __usercall(ecx=ent+0x2078, eax=const u32* pKey) ret 0; binds [ent+0x2084] for Action 0x2D OnExit unlock
 aiclass	api	ApiOff::kGaoGetDir	offset	0x0410	void __cdecl(void* pGao, float outDir3[3]); reads GAO forward direction vector
 aiclass	api	ApiOff::kGaoGetKey	offset	0x0544	u32 __cdecl(void* pGao); reads GAO resource/object key for ladder NetVar binding
+
+aiclass	manager	kDeployLocMgrPtr	ptr	0x771018	Deployment location marker singleton read by cMenuRespawn and TacMap UI
+aiclass	manager	kNonMissionTriggerCount	ptr	0x770DAC	u32 active AI_NonMissionAreaKillTrigger* count
+aiclass	manager	kMenusSingletonPtr	ptr	0x7712C0	Menus root singleton ptr (+0x1A0 stateObj -> +0x1D54 menuScreen, +0x2074 reason)
+aiclass	player	kPlayerPostNetSerialize	func	0x149670	AI_EntityHuman::OnPostNetSerialize (vt+0x94); wrapped with local-player flag on Bots
+aiclass	player	kPlayerCcUpdate	func	0x1546C0	AI_EntityHuman::UpdateCharacterController (vt+0x3EC); wrapped with local-player flag on Bots
+aiclass	player	kPlayerActionSync	func	0x1D3540	AI_EntityPlayer::SyncActions (vt+0x408 -> 0x1014FB60); wrapped with local-player flag on Bots
+aiclass	net	kMarkNetVarDirty	func	0x19FC10	void __usercall(eax=NetVar*); marks kHeadElemNetVar/kHeadVariantNetVar dirty for remote clients
+aiclass	combat	kHealthCompTakeDamage	func	0x00A100	void __usercall(esi=ent+0x124, stack float dmg) ret 4 (dmg=-1.0f instant kill)
+aiclass	spawn	kIsPosInNonMissionKillZone	func	0x0F7B10	u8 __usercall(ebx=const float* pos3, stack u32 team) cdecl; checks spawn-protection / OOB volume
+aiclass	spawn	kQueueEvent0xB2OutOfArea	func	0x0F8540	void* __usercall(eax=AI_EntityPlayer*) ret 0; queues out-of-area event 0xB2
+aiclass	spawn	kOutOfAreaKillTimerFloat	data	0x7240F0	float Adversarial\SpawnCamping\OutOfAreaKillTimer (default 10.0s)
+aiclass	spawn	kSpawnGroupSetActive	func	0x26A780	void __thiscall(void* AI_PlayerSpawningPositionGroup*, u32 bActive) ret 4; updates active + UI NetVars

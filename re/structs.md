@@ -202,3 +202,18 @@ Used by `cNetRulesManager::GetPlayerNameByUserId` (`0x100925a0`), `updateScorebo
   - `[0x00FE92F8]`: `+0x78` entry count, `+0x7C` array of `0x10`-byte zone entries (`+0x08` `u32 zoneId`, `+0x0C` `zonePtr`).
   - `zonePtr + 0x2154` -> `cCoverData`: `+0x14` `CoverNode**`, `+0x34` `u16` remap table, `+0x3A` `u16` count (e.g. `985` unique baked cover nodes loaded across the tested map; `CoverNodeToInfo` at `0x009BD640` reads `+0x08` dir, `+0x7C` snap pos, `+0x98/+0x9A/+0x9B` height/edge flags).
 - Full cover node tables, Low/High ADS Peek & Blindfire bitmasks (`+0x225C`/`+0x2260`), and AI reuse patterns are documented in [re/cover_system.md](file:///d:/Tom%20Clancy's%20Ghost%20Recon%20Future%20Soldier%20uplay%20DEV/GRFS-PVP-Bots/re/cover_system.md).
+
+## 16. 2-PC Replication, Secondary Deployment Groups & Election Offsets (`v0.37.0`)
+- **`OnlineMode` Host-Election Offsets (`Future Soldier DX11.exe`, `vt[+0x10C]` `0x00A56F10`)**:
+  - `+0x1ACC` (`u8` `kElectedMatchHostPeerId`), `+0x1AD0` (`u32` `kElectedMatchHostScore`), `+0x1AD4` (`u32` `kRankedHostCount`), `+0x1AD8` (`RankedHostEntry*` `{u8 peerId, u8 pad[3], u32 score, u32 unreach}`).
+  - Pinning local session host as match host (`PinMatchHostToLobbyHost = true`) prevents match-start host migration away from the bot-running PC (`+0x1C5C` `kExcludeLocalHostFlag`, `+0x1C5D` `kDemoteHostOnTieFlag`, `+0x1C60` `kNonHostScoreBonus`).
+- **Bot Remote Replication & NetVar Layout (`AI_EntityPlayer`)**:
+  - Wrap `vt[+0x94]` (`OnPostNetSerialize` `0x149670`), `vt[+0x3EC]` (`UpdateCharacterController` `0x1546C0`), and `vt[+0x408]` (`SyncActions` `0x1D3540`) with local-player flag so Bots serialize `kActionNetVar` (`+0x2000`, count `+0x2010`, sent-delta `+0x204C`) and `kNetMoveVar` (`+0x20B0`) identically to a real host player.
+  - Mark `+0x4B88` / `+0x4B78` head mesh/variant NetVars dirty via `kMarkNetVarDirty` (`0x19FC10`) so unpatched remote clients render bot heads.
+- **Permanent Secondary Deployment Groups (`AICLASS_PC_F.dll`)**:
+  - `cEntityManager + 0xD90/+0xD94`: `AI_PlayerSpawningPositionGroup*` count/array (`kSpawnPosGroupCount` / `kSpawnPosGroupData`).
+  - `AI_PlayerSpawningPositionGroup`: `+0x8C` `float[3] pos`, `+0xF0` `u8 activeNetVal`, `+0x100` `u8 teamNetVal`, `+0x104` `u8 defaultActive` (`0` = secondary/anti-camp group, `!= 0` = Primary Home Base), `+0x108` `u32 teamId` (`0=Both, 1=Ghost, 2=Bodark`), `+0x110` `void*[20] childGaos`, `+0x160` `u8 initialized`.
+  - Calling `SetActive(1)` (`0x26A780`) from `matchState 4..7` replicates active secondary deployment markers (`[AICLASS+0x771018]` `kDeployLocMgrPtr`: `+0x04` cnt, `+0x0C` data, `+0x88` groupGaoPtr, `+0x90` markerType) to all clients automatically (`cMenuRespawn` / `TacMap`).
+- **Menus & Spawn Protection**:
+  - `[AICLASS+0x7712C0]` (`kMenusSingletonPtr`) -> `+0x1A0` `kStateObj` -> `+0x1D54` `u32 kScreen`, `+0x2074` `u32 kReason`.
+  - `[AI_NetworkManager + 0x9E]` (`kFlags9E`): `0x04=SessionHost`, `0x08=ElectedMatchHost`, `0x10=IsOnline`, `0x20=IsMatchHostAuthority`.
