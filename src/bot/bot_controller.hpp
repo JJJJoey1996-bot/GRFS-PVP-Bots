@@ -17,6 +17,37 @@ struct BotSlotView {
     uintptr_t pGao    = 0;
 };
 
+struct SpawnDangerEval {
+    float     deathHeat = 0.0f;         // weighted recent team deaths near this spawn candidate
+    float     earlyDeathHeat = 0.0f;    // recent quick deaths (<=14s after spawn) near this candidate
+    bool      groupOnHotCooldown = false;
+    bool      primaryBaseCamped = false;
+    bool      teamDisadvantaged = false;
+    bool      wavePressureActive = false;
+    uintptr_t rallySecondaryGrp = 0;    // non-zero in V10 when rally window is active
+};
+
+SpawnDangerEval EvaluateSpawnCandidate(uint32_t team,
+                                       uint8_t botPolicy,
+                                       uintptr_t grp,
+                                       bool isSecondary,
+                                       const float candPos[3],
+                                       uint64_t nowMs) noexcept;
+
+uintptr_t TryLatchRallySecondaryGroup(uint32_t team,
+                                      uint8_t botPolicy,
+                                      uintptr_t bestSafeSecGrp,
+                                      uint64_t nowMs) noexcept;
+
+void NotifyBotSpawnedAtGroup(int botSlot,
+                             uint32_t team,
+                             uint8_t botPolicy,
+                             uintptr_t grp,
+                             bool isSecondary,
+                             bool antiCampRedirect,
+                             const float spawnPos[3],
+                             uint64_t nowMs) noexcept;
+
 void SetEnabled(bool enabled) noexcept;
 bool IsEnabled() noexcept;
 void SetCoverTestMode(bool enabled) noexcept;
@@ -24,8 +55,10 @@ bool IsCoverTestMode() noexcept;
 void SetCoverRecEnabled(bool enabled) noexcept;
 bool IsCoverRecEnabled() noexcept;
 void RequestCoverRecMark() noexcept;
+void RequestDiagMarkDump() noexcept;
 void ResetCoverRecorder() noexcept;
 void ResetAll() noexcept;
+void PrepareBotRemoval(size_t slotIdx, uintptr_t aiBase) noexcept;
 
 bool ProbeWorldRayClearDx11(uintptr_t exeBase,
                             const float startPos[3],
