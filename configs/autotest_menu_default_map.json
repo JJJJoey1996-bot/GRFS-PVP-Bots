@@ -1,0 +1,67 @@
+[
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 0,
+    "delayMs": 1200,
+    "dik": "0x1C",
+    "holdMs": 160,
+    "comment": "Dismiss PRESS ANY KEY to enter // MAIN"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 35,
+    "delayMs": 1000,
+    "dik": "0x1C",
+    "holdMs": 160,
+    "comment": "Enter MULTIPLAYER (top item in // MAIN)"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 23,
+    "delayMs": 1000,
+    "dik": "0xD0",
+    "holdMs": 140,
+    "comment": "Highlight CONNECTION: Quick Match"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 23,
+    "delayMs": 600,
+    "dik": "0x1C",
+    "holdMs": 160,
+    "comment": "Open CONNECTION dropdown"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 23,
+    "delayMs": 600,
+    "dik": "0xD0",
+    "holdMs": 140,
+    "comment": "Highlight Custom Match"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 23,
+    "delayMs": 600,
+    "dik": "0x1C",
+    "holdMs": 160,
+    "comment": "Select Custom Match (collapses to HOST MATCH)"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 23,
+    "delayMs": 800,
+    "dik": "0x1C",
+    "holdMs": 160,
+    "comment": "Click HOST MATCH to enter Custom Match hosted lobby"
+  },
+  {
+    "whenAiLoaded": true,
+    "whenMenuScreen": 8,
+    "whenInLobby": true,
+    "delayMs": 2500,
+    "dik": "0x1C",
+    "holdMs": 180,
+    "comment": "Click LAUNCH to start Custom Match on default first map (Pipeline)"
+  }
+]

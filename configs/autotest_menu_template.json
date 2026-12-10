@@ -1,0 +1,16 @@
+[
+  {
+    "comment": "Wait 4s on main menu (aiLoaded=false) and press Enter",
+    "whenAiLoaded": false,
+    "whenMatchState": -1,
+    "delayMs": 4000,
+    "vk": 13
+  },
+  {
+    "comment": "Example: navigate menu with Down (40) or Enter (13) once state matches; customize to your menu route",
+    "whenAiLoaded": false,
+    "whenMatchState": 0,
+    "delayMs": 1500,
+    "vk": 13
+  }
+]

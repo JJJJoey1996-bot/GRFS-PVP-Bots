@@ -1,0 +1,41 @@
+{
+  "mode": "Conflict",
+  "mapCount": 18,
+  "nav": {
+    "notes": "Verified on scr=8 (// LOBBY): default focus is LAUNCH (idx=0); idx=1 is GAME TYPE; idx=2 is MAP. Pressing 0xD0, 0xD0, 0x1C opens // SELECT MAP (scr remains 8). Horizontal carousel starts at idx=0 (Pipeline), wraps modulo 18, 0xCD advances +1 right. Pressing 0x1C selects the map and automatically returns focus to LAUNCH (idx=0).",
+    "baseToLobby": [
+      { "whenAiLoaded": true, "whenMenuScreen": 0,  "delayMs": 1200, "dik": "0x1C", "holdMs": 160, "comment": "Dismiss PRESS ANY KEY to enter // MAIN" },
+      { "whenAiLoaded": true, "whenMenuScreen": 35, "delayMs": 1000, "dik": "0x1C", "holdMs": 160, "comment": "Enter MULTIPLAYER (top item in // MAIN)" },
+      { "whenAiLoaded": true, "whenMenuScreen": 23, "delayMs": 1000, "dik": "0xD0", "holdMs": 140, "comment": "Highlight CONNECTION: Quick Match" },
+      { "whenAiLoaded": true, "whenMenuScreen": 23, "delayMs": 600,  "dik": "0x1C", "holdMs": 160, "comment": "Open CONNECTION dropdown" },
+      { "whenAiLoaded": true, "whenMenuScreen": 23, "delayMs": 600,  "dik": "0xD0", "holdMs": 140, "comment": "Highlight Custom Match" },
+      { "whenAiLoaded": true, "whenMenuScreen": 23, "delayMs": 600,  "dik": "0x1C", "holdMs": 160, "comment": "Select Custom Match (collapses to HOST MATCH)" },
+      { "whenAiLoaded": true, "whenMenuScreen": 23, "delayMs": 800,  "dik": "0x1C", "holdMs": 160, "comment": "Click HOST MATCH to enter Custom Match hosted lobby" }
+    ],
+    "openMapSelectDiks": ["0xD0", "0xD0", "0x1C"],
+    "stepRightDik": "0xCD",
+    "confirmMapDik": "0x1C",
+    "returnToLaunchDiks": [],
+    "launchDik": "0x1C"
+  },
+  "maps": [
+    { "index": 0,  "uiSlot": 1,  "name": "Pipeline",       "dlc": false },
+    { "index": 1,  "uiSlot": 2,  "name": "Market",         "dlc": false },
+    { "index": 2,  "uiSlot": 3,  "name": "Overpass",       "dlc": false },
+    { "index": 3,  "uiSlot": 4,  "name": "Harbor",         "dlc": false },
+    { "index": 4,  "uiSlot": 5,  "name": "Cargo",          "dlc": false },
+    { "index": 5,  "uiSlot": 6,  "name": "Rig",            "dlc": false },
+    { "index": 6,  "uiSlot": 7,  "name": "Sand Storm",     "dlc": false },
+    { "index": 7,  "uiSlot": 8,  "name": "Underground",    "dlc": false },
+    { "index": 8,  "uiSlot": 9,  "name": "Mill",           "dlc": false },
+    { "index": 9,  "uiSlot": 10, "name": "Alpha",          "dlc": false },
+    { "index": 10, "uiSlot": 11, "name": "Riot",           "dlc": true  },
+    { "index": 11, "uiSlot": 12, "name": "Skyline",        "dlc": true  },
+    { "index": 12, "uiSlot": 13, "name": "Evicted",        "dlc": true  },
+    { "index": 13, "uiSlot": 14, "name": "Switchback",     "dlc": true  },
+    { "index": 14, "uiSlot": 15, "name": "Palace",         "dlc": true  },
+    { "index": 15, "uiSlot": 16, "name": "Transit",        "dlc": false },
+    { "index": 16, "uiSlot": 17, "name": "Market (Night)", "dlc": false },
+    { "index": 17, "uiSlot": 18, "name": "Harbor (Night)", "dlc": false }
+  ]
+}
