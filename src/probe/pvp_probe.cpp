@@ -3581,19 +3581,41 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
                                      bool matchIsOnline,
                                      bool matchIsHostAuth,
                                      ULONGLONG nowMs) noexcept {
-    if (!g_cfg.alwaysEnableSecondarySpawns || !aiBase || !rulesMgr) return;
-    if (matchIsOnline && !matchIsHostAuth) return;
-    if (matchState < 4u || matchState > 7u) return;
-
     static uint32_t s_lastRulesMgr = 0u;
     static ULONGLONG s_lastTickMs = 0ull;
     static bool s_loggedMapDump = false;
     static uint32_t s_activationLogsLeft = 16u;
+    static std::vector<uintptr_t> s_forcedActiveGrps;
     if (rulesMgr != s_lastRulesMgr) {
         s_lastRulesMgr = rulesMgr;
         s_loggedMapDump = false;
         s_activationLogsLeft = 16u;
+        s_forcedActiveGrps.clear();
     }
+    if (!aiBase || !rulesMgr) return;
+    if (matchIsOnline && !matchIsHostAuth) return;
+    if (matchState < 4u || matchState > 7u) return;
+
+    if (!g_cfg.alwaysEnableSecondarySpawns) {
+        if (!s_forcedActiveGrps.empty()) {
+            size_t reverted = 0u;
+            for (uintptr_t grp : s_forcedActiveGrps) {
+                uint8_t liveAct = 0u;
+                if (Core::SafeRead(grp + Game::SpawnGroupOff::kActiveNetVal, liveAct) && liveAct != 0u) {
+                    uint32_t exc = 0u;
+                    if (SehCallSpawnGroupSetActive(aiBase, grp, 0u, &exc) && exc == 0u) {
+                        ++reverted;
+                    }
+                }
+            }
+            Core::Logger::Log("SEC_SPAWN", "Reverted %zu/%zu forced secondary spawn group(s) back to default.",
+                              reverted, s_forcedActiveGrps.size());
+            Core::Logger::Flush();
+            s_forcedActiveGrps.clear();
+        }
+        return;
+    }
+
     if (s_lastTickMs != 0ull && (nowMs - s_lastTickMs) < 250ull) {
         return;
     }
@@ -3714,7 +3736,12 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
             continue;
         }
         uint32_t exc = 0u;
-        SehCallSpawnGroupSetActive(aiBase, grp, 1u, &exc);
+        const bool okAct = SehCallSpawnGroupSetActive(aiBase, grp, 1u, &exc);
+        if (okAct && exc == 0u) {
+            if (std::find(s_forcedActiveGrps.begin(), s_forcedActiveGrps.end(), grp) == s_forcedActiveGrps.end()) {
+                s_forcedActiveGrps.push_back(grp);
+            }
+        }
         if (s_activationLogsLeft > 0u) {
             --s_activationLogsLeft;
             float gPos[3]{};
@@ -6999,10 +7026,11 @@ void QueryUiSnapshot(BotOverlay::Snapshot* out) noexcept {
     s.lobbyMax          = g_lobbyMax.load(std::memory_order_acquire);
     s.lobbySessionCount = g_lobbySessionCount.load(std::memory_order_acquire);
     s.lobbyInjectedBots = g_lobbyInjectedBotCount.load(std::memory_order_acquire);
-    s.plannedEnemyCount = g_plannedEnemyBots.load(std::memory_order_acquire);
-    s.plannedAllyCount  = g_plannedAllyBots.load(std::memory_order_acquire);
-    s.autoLowerLobbyMin = g_cfg.autoLowerLobbyMinPlayers;
-    s.aiEnabled         = BotController::IsEnabled();
+    s.plannedEnemyCount          = g_plannedEnemyBots.load(std::memory_order_acquire);
+    s.plannedAllyCount           = g_plannedAllyBots.load(std::memory_order_acquire);
+    s.autoLowerLobbyMin          = g_cfg.autoLowerLobbyMinPlayers;
+    s.alwaysEnableSecondarySpawns = g_cfg.alwaysEnableSecondarySpawns;
+    s.aiEnabled                  = BotController::IsEnabled();
     s.allowFire         = g_cfg.botAllowFire;
     s.useCover          = g_cfg.botUseCover;
     s.allowGrenades     = g_cfg.botAllowGrenades;
@@ -7275,6 +7303,24 @@ void UiToggleLobbyAutoStart() noexcept {
         2600u);
 }
 
+void UiToggleSecondarySpawns() noexcept {
+    const bool zh = IsUiZh();
+    if (IsPassiveClientModeNow()) {
+        BotOverlay::ShowToast(zh ? L"客机被动模式: 备用出生点由主机控制"
+                                 : L"Client Passive Mode: Controlled by Host",
+                              2800u);
+        return;
+    }
+    g_cfg.alwaysEnableSecondarySpawns = !g_cfg.alwaysEnableSecondarySpawns;
+    BotOverlay::ShowToast(
+        zh ? (g_cfg.alwaysEnableSecondarySpawns ? L"备用出生点: 打开 (常驻开启)" : L"备用出生点: 默认 (按原版规则)")
+           : (g_cfg.alwaysEnableSecondarySpawns ? L"Secondary Spawns: ON (Always Active)" : L"Secondary Spawns: Default (Stock Rules)"),
+        2800u);
+    Core::Logger::Log("SEC_SPAWN", "Secondary spawns mode toggled -> %s (UI).",
+                      g_cfg.alwaysEnableSecondarySpawns ? "ON" : "DEFAULT");
+    Core::Logger::Flush();
+}
+
 void UiToggleCoverRec() noexcept {
     const bool next = !BotController::IsCoverRecEnabled();
     BotController::SetCoverRecEnabled(next);
@@ -7313,9 +7359,10 @@ DWORD WINAPI WorkerProc(LPVOID) {
     uiBridge.onAddEnemy             = &UiAddEnemyBot;
     uiBridge.onAddAlly              = &UiAddAllyBot;
     uiBridge.onFill6v6              = &UiFill6v6;
-    uiBridge.onClearPlanned         = &UiClearPlanned;
-    uiBridge.onToggleLobbyAutoStart = &UiToggleLobbyAutoStart;
-    uiBridge.onRespawnDead          = &UiRespawnDead;
+    uiBridge.onClearPlanned          = &UiClearPlanned;
+    uiBridge.onToggleLobbyAutoStart  = &UiToggleLobbyAutoStart;
+    uiBridge.onToggleSecondarySpawns = &UiToggleSecondarySpawns;
+    uiBridge.onRespawnDead           = &UiRespawnDead;
     uiBridge.onToggleAi             = &UiToggleAi;
     uiBridge.onToggleFire           = &UiToggleFire;
     uiBridge.onToggleCover          = &UiToggleCover;
