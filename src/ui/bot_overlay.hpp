@@ -23,8 +23,9 @@ struct Snapshot {
     int      liveAllyAlive       = 0;
     int      liveAllyTotal       = 0;
     int      queuedCount         = 0;
-    bool     autoLowerLobbyMin   = true;
-    bool     aiEnabled           = true;
+    bool     autoLowerLobbyMin           = true;
+    bool     alwaysEnableSecondarySpawns = false;
+    bool     aiEnabled                   = true;
     bool     allowFire           = true;
     bool     useCover            = true;
     bool     allowGrenades       = true;
@@ -40,6 +41,7 @@ struct UiBridge {
     void (*onFill6v6)() noexcept                  = nullptr;
     void (*onClearPlanned)() noexcept             = nullptr;
     void (*onToggleLobbyAutoStart)() noexcept     = nullptr;
+    void (*onToggleSecondarySpawns)() noexcept    = nullptr;
     void (*onRespawnDead)() noexcept              = nullptr;
     void (*onToggleAi)() noexcept                 = nullptr;
     void (*onToggleFire)() noexcept               = nullptr;

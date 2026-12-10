@@ -276,11 +276,11 @@ CanvasBuffer g_toastCanvas;
 
 // Menu geometry & interaction state
 constexpr int kMenuW       = 600;
-constexpr int kMenuH       = 620;
+constexpr int kMenuH       = 654;
 constexpr int kHeaderH     = 84;
 constexpr int kRowStartY   = 96;
 constexpr int kRowH        = 34;
-constexpr int kRowCount    = 14;
+constexpr int kRowCount    = 15;
 constexpr int kToastW      = 600;
 constexpr int kToastH      = 54;
 
@@ -318,6 +318,7 @@ bool SnapEquals(const Snapshot& a, const Snapshot& b) noexcept {
            a.liveAllyTotal == b.liveAllyTotal &&
            a.queuedCount == b.queuedCount &&
            a.autoLowerLobbyMin == b.autoLowerLobbyMin &&
+           a.alwaysEnableSecondarySpawns == b.alwaysEnableSecondarySpawns &&
            a.aiEnabled == b.aiEnabled &&
            a.allowFire == b.allowFire &&
            a.useCover == b.useCover &&
@@ -338,16 +339,17 @@ void ExecuteRowAction(int rowIdx, int dirDelta) noexcept {
         case 1:  if (b.onAddAlly)             b.onAddAlly();             break;
         case 2:  if (b.onFill6v6)             b.onFill6v6();             break;
         case 3:  if (b.onClearPlanned)        b.onClearPlanned();        break;
-        case 4:  if (b.onToggleLobbyAutoStart) b.onToggleLobbyAutoStart(); break;
-        case 5:  if (b.onRespawnDead)         b.onRespawnDead();         break;
-        case 6:  if (b.onToggleAi)            b.onToggleAi();            break;
-        case 7:  if (b.onToggleFire)          b.onToggleFire();          break;
-        case 8:  if (b.onToggleCover)         b.onToggleCover();         break;
-        case 9:  if (b.onToggleGrenades)      b.onToggleGrenades();      break;
-        case 10: if (b.onCycleSkill)          b.onCycleSkill(dirDelta != 0 ? dirDelta : 1); break;
-        case 11: if (b.onToggleCoverRec)      b.onToggleCoverRec();      break;
-        case 12: if (b.onToggleLanguage)      b.onToggleLanguage();      break;
-        case 13: SetMenuOpen(false); break;
+        case 4:  if (b.onToggleLobbyAutoStart)  b.onToggleLobbyAutoStart();  break;
+        case 5:  if (b.onToggleSecondarySpawns) b.onToggleSecondarySpawns(); break;
+        case 6:  if (b.onRespawnDead)           b.onRespawnDead();           break;
+        case 7:  if (b.onToggleAi)              b.onToggleAi();              break;
+        case 8:  if (b.onToggleFire)            b.onToggleFire();            break;
+        case 9:  if (b.onToggleCover)           b.onToggleCover();           break;
+        case 10: if (b.onToggleGrenades)        b.onToggleGrenades();        break;
+        case 11: if (b.onCycleSkill)            b.onCycleSkill(dirDelta != 0 ? dirDelta : 1); break;
+        case 12: if (b.onToggleCoverRec)        b.onToggleCoverRec();        break;
+        case 13: if (b.onToggleLanguage)        b.onToggleLanguage();        break;
+        case 14: SetMenuOpen(false); break;
         default: break;
     }
     g_menuDirty = true;
@@ -423,11 +425,11 @@ void PollMenuInput(IDXGISwapChain* sc) noexcept {
     }
 
     if (pressedEdge[2]) { // LEFT
-        if (g_selectedRow == 4 || (g_selectedRow >= 6 && g_selectedRow <= 12)) {
+        if (g_selectedRow == 4 || g_selectedRow == 5 || (g_selectedRow >= 7 && g_selectedRow <= 13)) {
             ExecuteRowAction(g_selectedRow, -1);
         }
     } else if (pressedEdge[3]) { // RIGHT
-        if (g_selectedRow == 4 || (g_selectedRow >= 6 && g_selectedRow <= 12)) {
+        if (g_selectedRow == 4 || g_selectedRow == 5 || (g_selectedRow >= 7 && g_selectedRow <= 13)) {
             ExecuteRowAction(g_selectedRow, 1);
         }
     } else if (pressedEdge[4] || pressedEdge[5]) { // ENTER / SPACE
@@ -730,6 +732,7 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
         L"Fill Full 6v6 Match  (Hotkey F12)",
         L"Clear Lobby / Planned Bots",
         L"Force-Lower Lobby Min Start  (Host)",
+        L"Secondary Spawn Points  (Host)",
         L"Respawn All Dead Bots  (Shift+F7)",
         L"Bot AI Master Switch",
         L"Bot Auto Fire  (AllowFire)",
@@ -746,6 +749,7 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
         L"一键补满 6v6 完整对局  (快捷键 F12)",
         L"清零大厅预配人数",
         L"强制降最低人数提前发车  (公开大厅主机)",
+        L"备用出生点  (主机)",
         L"复活当前所有已阵亡 Bot  (Shift+F7)",
         L"Bot AI 主控开关",
         L"Bot 自动开火  (AllowFire)",
@@ -787,21 +791,25 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
         valCols[row] = v ? 0xFF5CE18Cu : 0xFFFF6E6Eu;
     };
     setBoolVal(4, snap.autoLowerLobbyMin);
-    std::swprintf(valBufs[5], 48, zh ? L"[ 全部复活 ]" : L"[ Respawn All ]");
-    valCols[5] = 0xFF9AC8FFu;
-    setBoolVal(6, snap.aiEnabled);
-    setBoolVal(7, snap.allowFire);
-    setBoolVal(8, snap.useCover);
-    setBoolVal(9, snap.allowGrenades);
+    std::swprintf(valBufs[5], 48,
+                  zh ? (snap.alwaysEnableSecondarySpawns ? L"[ 打开 ]" : L"[ 默认 ]")
+                     : (snap.alwaysEnableSecondarySpawns ? L"[ ON ]" : L"[ Default ]"));
+    valCols[5] = snap.alwaysEnableSecondarySpawns ? 0xFF5CE18Cu : 0xFF9AC8FFu;
+    std::swprintf(valBufs[6], 48, zh ? L"[ 全部复活 ]" : L"[ Respawn All ]");
+    valCols[6] = 0xFF9AC8FFu;
+    setBoolVal(7, snap.aiEnabled);
+    setBoolVal(8, snap.allowFire);
+    setBoolVal(9, snap.useCover);
+    setBoolVal(10, snap.allowGrenades);
 
     const int clampedSkill = (snap.skillPreset >= 0 && snap.skillPreset <= 2) ? snap.skillPreset : 1;
-    std::swprintf(valBufs[10], 48, L"< %s >", skillNames[clampedSkill]);
-    valCols[10] = 0xFFFFD066u;
-    setBoolVal(11, snap.coverRecEnabled);
-    std::swprintf(valBufs[12], 48, zh ? L"< 中文 >" : L"< English >");
-    valCols[12] = 0xFF5CE1FFu;
-    std::swprintf(valBufs[13], 48, zh ? L"[ 收起 ]" : L"[ Close ]");
-    valCols[13] = 0xFFB0C0D4u;
+    std::swprintf(valBufs[11], 48, L"< %s >", skillNames[clampedSkill]);
+    valCols[11] = 0xFFFFD066u;
+    setBoolVal(12, snap.coverRecEnabled);
+    std::swprintf(valBufs[13], 48, zh ? L"< 中文 >" : L"< English >");
+    valCols[13] = 0xFF5CE1FFu;
+    std::swprintf(valBufs[14], 48, zh ? L"[ 收起 ]" : L"[ Close ]");
+    valCols[14] = 0xFFB0C0D4u;
 
     for (int r = 0; r < kRowCount; ++r) {
         const int ry = kRowStartY + r * kRowH;
