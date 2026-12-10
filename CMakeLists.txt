@@ -12,6 +12,7 @@ add_library(GRFS_PvpBots SHARED
     src/core/mem.cpp
     src/core/logger.cpp
     src/core/config.cpp
+    src/autotest/self_test.cpp
     src/bot/bot_controller.cpp
     src/probe/pvp_probe.cpp
     src/ui/bot_overlay.cpp

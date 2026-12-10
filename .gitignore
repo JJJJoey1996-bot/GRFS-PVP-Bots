@@ -25,3 +25,4 @@ __pycache__/
 *.log
 logs/
 captures/
+selftest_reports/

@@ -2,15 +2,16 @@
 schema: grfs-pvp-bots-agents/v2
 project: "GRFS PVP AI Bots (Tom Clancy's Ghost Recon: Future Soldier PC v1.8)"
 stage:
-  version: "v0.36.1-alpha"
-  status: "Early Alpha Developer Preview (Single-PC tested only)"
-  gate: "M1-M4 Alpha -> M5 (2-PC Multi-Client Sync Verification Pending)"
+  version: "v0.37.0-alpha"
+  status: "Alpha (2-PC Host+Client & Headless Multi-Map Verified)"
+  gate: "M5 Verified -> M6 (All-Mode Objectives & Broad Multi-PC Endurance)"
 paths:
   repo_root: "."
   default_game_root: "../Tom Clancy's Ghost Recon Future Soldier"
   re_knowledge_base: "re/"
 re_knowledge_base:
   handoff_doc: "docs/DEVELOPER_HANDOFF.md"
+  self_test_doc: "docs/AI_SELFTEST.md"
   symbol_table: "re/addresses_bot.tsv"
   struct_layouts: "re/structs.md"
   cover_system: "re/cover_system.md"
@@ -29,6 +30,9 @@ hard_guardrails:
   - "NEVER clear EngineApi WString hook orig pointers (g_origFreeWStr) across AICLASS reloads while EngineApi::vt[+0x54] remains hooked (pool exhaustion crash)."
   - "NEVER start Action 0x23 (cActionCoverEnter) on synthetic Bots (ent+0x33E0 cPlayerCover* is nullptr -> permanent freeze)."
   - "ALWAYS verify live vtable/ApiTable slot pointers in Ensure*HookInstalled() rather than trusting cached g_*HookActive booleans."
+  - "KEEP PinMatchHostToLobbyHost (kExcludeLocalHostFlag / kDemoteHostOnTieFlag) and AI_EntityPlayer NetVar sync hooks (vt[+0x94/+0x3EC/+0x408] + kMarkNetVarDirty) active so unpatched remote clients receive full bot animations and head meshes."
+  - "ALWAYS lock RefreshTeamBaseZones to Primary Home Base groups (kDefaultActive != 0); NEVER let Permanent Secondary Deployment Locations inflate enemy-base No-Go Zones."
+  - "KEEP botAiPolicy bounds in src/core/config.cpp synced with max policy (currently 10), and NEVER alter locked 3A spatial cone accuracy parameters during tactical AI evolution."
   - "NEVER use `&&` or `||` in PowerShell 5.1; use `;` and check $LASTEXITCODE."
 re_discipline:
   - "1. LOOKUP FIRST: Read docs/DEVELOPER_HANDOFF.md, re/addresses_bot.tsv, re/structs.md, and src/game/managers.hpp BEFORE running any disassembly query."
