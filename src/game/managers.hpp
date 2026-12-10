@@ -9,8 +9,10 @@ namespace AiRva {
     inline constexpr uintptr_t kAiNetworkManagerPtr       = 0x770FFC;
     inline constexpr uintptr_t kProjectileManagerPtr    = 0x77100C;
     inline constexpr uintptr_t kAiSpawningPosManagerPtr = 0x771014;
+    inline constexpr uintptr_t kDeployLocMgrPtr         = 0x771018; // Deployment location markers for cMenuRespawn / TacMap
     inline constexpr uintptr_t kAiTeamMateManagerPtr    = 0x77101C;
     inline constexpr uintptr_t kAdversarialManagerPtr   = 0x771034;
+    inline constexpr uintptr_t kNonMissionTriggerCount  = 0x770DAC; // uint32_t count of active AI_NonMissionAreaKillTrigger*
     inline constexpr uintptr_t kFactionManagerPtr       = 0x7710A8;
     inline constexpr uintptr_t kInputManagerPtr         = 0x7710D0;
     inline constexpr uintptr_t kNetRulesManagerPtr      = 0x7710EC;
@@ -18,6 +20,7 @@ namespace AiRva {
     inline constexpr uintptr_t kScoreboardManagerPtr    = 0x771118;
     inline constexpr uintptr_t kEntityManagerPtr        = 0x7711E8;
     inline constexpr uintptr_t kIntelElementFamilyPtr   = 0x771258;
+    inline constexpr uintptr_t kMenusSingletonPtr       = 0x7712C0; // Menus root ptr (verified in AICLASS_PC_F.dll)
     inline constexpr uintptr_t kAiApiTablePtr           = 0x75CC04;
     inline constexpr uintptr_t kYetiEnginePtr           = 0x76DD34;
     inline constexpr uintptr_t kNetPlayerBankIdx        = 0x728E1C;
@@ -34,6 +37,13 @@ namespace AiRva {
     inline constexpr uintptr_t kPlayerVf18              = 0x1C18A0;
     inline constexpr uintptr_t kPlayerVf19SlotOff       = 0x4C;    // vf[19]
     inline constexpr uintptr_t kPlayerVf19              = 0x1C42D0; // AI_EntityPlayer::UpdateRemote
+    inline constexpr uintptr_t kPlayerPostNetSerializeSlotOff = 0x94; // vt[+0x94]
+    inline constexpr uintptr_t kPlayerPostNetSerialize  = 0x149670; // AI_EntityHuman::OnPostNetSerialize
+    inline constexpr uintptr_t kPlayerCcUpdateSlotOff   = 0x3EC;    // vt[+0x3EC]
+    inline constexpr uintptr_t kPlayerCcUpdate          = 0x1546C0; // AI_EntityHuman::UpdateCharacterController
+    inline constexpr uintptr_t kPlayerActionSyncSlotOff = 0x408;    // vt[+0x408]
+    inline constexpr uintptr_t kPlayerActionSync        = 0x1D3540; // AI_EntityPlayer::SyncActions -> 0x1014FB60
+    inline constexpr uintptr_t kMarkNetVarDirty         = 0x19FC10; // void __usercall(eax=NetVar*)
     inline constexpr uintptr_t kHumanUpdateLocal        = 0x150FB0; // void __thiscall(AI_EntityHuman*)
     inline constexpr uintptr_t kPlayerUpdateSensorOutline = 0x1D2EA0; // void __usercall(esi=AI_EntityPlayer*), 0 stack args, ret
     inline constexpr uintptr_t kPlayerSub2A78Update     = 0x298610; // void __usercall(eax=ent+0x2A78, float dt), ret 0x4
@@ -166,12 +176,20 @@ namespace AiRva {
     inline constexpr uintptr_t kAct2DSetDir              = 0x36CF10; // void __thiscall(void* act2D, float dx, float dy, float dz) ret 0xC
     inline constexpr uintptr_t kAct2DSetNumRungs         = 0x36CFA0; // void __usercall(eax=act2D, cl=uint8_t numRungs) ret 0
     inline constexpr uintptr_t kPlayerSetLadderGaoKey    = 0x02FA00; // void __usercall(ecx=ent+0x2078, eax=const uint32_t* pKey) ret 0
+
+    // Native health kill & non-mission / spawn-protection kill zones (verified in AICLASS_PC_F.dll)
+    inline constexpr uintptr_t kHealthCompTakeDamage       = 0x00A100; // void __usercall(esi = ent+0x124, stack float dmg) ret 4 (dmg=-1.0f kills)
+    inline constexpr uintptr_t kIsPosInNonMissionKillZone  = 0x0F7B10; // uint8_t __usercall(ebx = const float* pos3, stack uint32_t team) cdecl
+    inline constexpr uintptr_t kQueueEvent0xB2OutOfArea    = 0x0F8540; // void* __usercall(eax = AI_EntityPlayer*) ret 0
+    inline constexpr uintptr_t kOutOfAreaKillTimerFloat    = 0x7240F0; // float Adversarial\SpawnCamping\OutOfAreaKillTimer (default 10.0f)
+    inline constexpr uintptr_t kSpawnGroupSetActive        = 0x26A780; // void __thiscall(void* grp, uint32_t bActive) ret 4
 } // namespace AiRva
 
 /// AI_EntityPlayer offsets
 namespace PlayerOff {
     inline constexpr uintptr_t kTeam             = 0x88;   // uint32_t, read by GetTeam (vt+0xBC)
     inline constexpr uintptr_t kDeltaTime           = 0x74;   // float
+    inline constexpr uintptr_t kHealthCompOffset = 0x124;  // embedded cHealthComponent (+0x4C flags, +0x54 curHp)
     inline constexpr uintptr_t kHealth1          = 0x16C;
     inline constexpr uintptr_t kHealthFlags      = 0x170;  // uint16_t (cHealthComponent+0x4C: bit 1=ALIVE, bit 2=INVINCIBLE)
     inline constexpr uintptr_t kHealth2          = 0x178;  // float, live current HP (cHealthComponent+0x54)
@@ -235,6 +253,8 @@ namespace PlayerOff {
     inline constexpr uintptr_t kGadgetPrepAction49Obj   = 0x1A34; // embedded Action 0x49 (vt+0x6E0BB0, +0x0C state)
     inline constexpr uintptr_t kGadgetDeployAction4AObj = 0x1A6C; // embedded Action 0x4A (vt+0x6E0C10, +0x0C state)
     inline constexpr uintptr_t kVaultAction10Obj        = 0x1BD8; // embedded Action 0x10 (vt+0x672348, low-cover vault over)
+    inline constexpr uintptr_t kActionNetVar            = 0x2000; // ActionList NetVar (+0x2010 count, +0x204C sent-delta count)
+    inline constexpr uintptr_t kNetMoveVar              = 0x20B0; // NetMove NetVar (+0x0A flags, +0x0B varId)
     inline constexpr uintptr_t kLadderGaoKeyNetVar      = 0x2078; // NetVar<u32> ladder GAO key (+0x2084 read by Action 0x2D OnExit to unlock AI_Ladder+0x18)
     inline constexpr uintptr_t kCoverAction23Obj        = 0x3524; // embedded Action 0x23 (cActionCoverEnter, vt+0x680368, +0x0C state)
     inline constexpr uintptr_t kUseObjActionObj         = 0x382C; // embedded cActionUseObject (vt+0x6801B0)
@@ -248,7 +268,9 @@ namespace PlayerOff {
     inline constexpr uintptr_t kNetPlayerPtr          = 0x46FC; // cNetPlayer*
     inline constexpr uintptr_t kLoadoutReadyFlag      = 0x48A5; // uint8_t
     inline constexpr uintptr_t kBodySpecId            = 0x108;  // uint32_t (0x14=Rifleman, 0x17=Scout, 0x1A=Engineer)
+    inline constexpr uintptr_t kHeadVariantNetVar       = 0x4B6C; // NetVar<u8> (+0x0A flags, +0x0B varId, +0x0C cur, +0x0D lastSent)
     inline constexpr uintptr_t kHeadVariantId         = 0x4B78; // uint8_t, NetVar<u8> at +0x4B6C, consumed by 0x101D9D80
+    inline constexpr uintptr_t kHeadElemNetVar          = 0x4B7C; // NetVar<u8> (+0x0A flags, +0x0B varId, +0x0C cur, +0x0D lastSent)
     inline constexpr uintptr_t kHeadElemIdx           = 0x4B88; // uint8_t, NetVar<u8> at +0x4B7C, consumed by 0x101D9C50 EquipCharacterHead
     inline constexpr uintptr_t kHeadAttachPtr         = 0x4B8C; // void*
 } // namespace PlayerOff
@@ -362,6 +384,8 @@ namespace Dx11Va {
     inline constexpr uintptr_t kOnlineModeIsLocalSlot     = 0x00A53B00;
     inline constexpr uintptr_t kOnlineModeGetSlotsByPeerOff = 0x64;     // uint32_t __thiscall(void*, uint32_t peerId, int32_t* outSlots, uint32_t isSessionPeerId) [ret 0xC]
     inline constexpr uintptr_t kOnlineModeGetSlotsByPeer  = 0x00A54150;
+    inline constexpr uintptr_t kOnlineModeElectHostSlotOff  = 0x10C;    // void __thiscall(void*) Match-host election
+    inline constexpr uintptr_t kOnlineModeElectHost         = 0x00A56F10;
     inline constexpr uintptr_t kSessionRemoveSlotByIdx    = 0x00A56240; // void __stdcall(void* modeObj, uint32_t slotIdx)
     inline constexpr uintptr_t kRsServerSendToConn        = 0x005E1330; // void __thiscall(void* rsServer, uint32_t ch, uint32_t msgType, const void* data, uint32_t len, uint32_t connIdx)
     inline constexpr uintptr_t kEngineFreeWString         = 0x00B9EC20; // void __thiscall(void* engineApi, void* ptr)
@@ -390,6 +414,13 @@ namespace OnlineLobbyOff {
     inline constexpr uintptr_t kUiDirtyFlag             = 0x1AAD;
     inline constexpr uintptr_t kRosterChangedFlag       = 0x1AAE;
     inline constexpr uintptr_t kActiveRemotePeerMask    = 0x1AB4;
+    inline constexpr uintptr_t kElectedMatchHostPeerId  = 0x1ACC; // uint8_t (0xFF = fallback to Session Host)
+    inline constexpr uintptr_t kElectedMatchHostScore   = 0x1AD0; // uint32_t
+    inline constexpr uintptr_t kRankedHostCount         = 0x1AD4; // uint32_t
+    inline constexpr uintptr_t kRankedHostData          = 0x1AD8; // RankedHostEntry* (12 bytes each: { u8 peerId, u8 pad[3], u32 score, u32 unreach })
+    inline constexpr uintptr_t kExcludeLocalHostFlag    = 0x1C5C; // uint8_t
+    inline constexpr uintptr_t kDemoteHostOnTieFlag     = 0x1C5D; // uint8_t
+    inline constexpr uintptr_t kNonHostScoreBonus       = 0x1C60; // uint32_t
     inline constexpr uintptr_t kRecStarted              = 0x23;
     inline constexpr uintptr_t kRecKind                 = 0x27; // 1=QuickMatch, 2/3=Custom, 5=SquadRoom
     inline constexpr uintptr_t kRecMinPlayers           = 0x28;
@@ -421,6 +452,12 @@ namespace DxutOff {
     inline constexpr uintptr_t kHwndFocus               = 0x1A8; // HWND
 } // namespace DxutOff
 
+namespace MenusOff {
+    inline constexpr uintptr_t kStateObj = 0x1A0;
+    inline constexpr uintptr_t kScreen   = 0x1D54;
+    inline constexpr uintptr_t kReason   = 0x2074;
+} // namespace MenusOff
+
 /// cEntityManager layout offsets (size 0xEE4)
 namespace EntityMgrOff {
     inline constexpr uintptr_t kActiveVecCap    = 0x78;
@@ -435,6 +472,8 @@ namespace EntityMgrOff {
     inline constexpr size_t    kGameTypeObjTypeId  = 52; // AI_EntityGameTypeObject (vt +0x6D7200)
     inline constexpr size_t    kObjectiveTypeIdA   = 81; // AI_EntityObjectiveBase / Adversarial
     inline constexpr size_t    kObjectiveTypeIdB   = 83; // AI_EntityObjectiveBase / Adversarial
+    inline constexpr uintptr_t kSpawnPosGroupCount = 0xD90; // uint32_t count of AI_PlayerSpawningPositionGroup*
+    inline constexpr uintptr_t kSpawnPosGroupData  = 0xD94; // uintptr_t* array of AI_PlayerSpawningPositionGroup*
 } // namespace EntityMgrOff
 
 /// cEntity base layout offsets
@@ -478,6 +517,25 @@ namespace SpawnPosOff {
     inline constexpr uintptr_t kTeam       = 0xB4; // uint32_t (0=neutral, 1=Ghost, 2=Bodark)
 } // namespace SpawnPosOff
 
+/// AI_PlayerSpawningPositionGroup offsets (verified at 0x10269EF0..0x1026A9A5)
+namespace SpawnGroupOff {
+    inline constexpr uintptr_t kPos             = 0x8C;  // float[3] world position
+    inline constexpr uintptr_t kActiveNetVal    = 0xF0;  // uint8_t live active NetVar value
+    inline constexpr uintptr_t kTeamNetVal      = 0x100; // uint8_t live team NetVar value
+    inline constexpr uintptr_t kDefaultActive   = 0x104; // uint8_t Default Active Status (0 for dynamic anti-spawn-camp groups)
+    inline constexpr uintptr_t kTeamId          = 0x108; // uint32_t team (0=Both, 1=Ghost, 2=Bodark; swapped on side switch)
+    inline constexpr uintptr_t kSpawningPosList = 0x110; // void*[20] child GAO pointers
+    inline constexpr uintptr_t kInitialized     = 0x160; // uint8_t set to 1 once child GAOs resolved
+} // namespace SpawnGroupOff
+
+/// UI Deployment Location Marker list ([AICLASS+0x771018], verified at 0x104AD7C0 & 0x1051E4AE)
+namespace DeployMarkerOff {
+    inline constexpr uintptr_t kMgrCount    = 0x04; // uint32_t
+    inline constexpr uintptr_t kMgrDataPtr  = 0x0C; // uintptr_t*
+    inline constexpr uintptr_t kGroupGaoPtr = 0x88; // uintptr_t linked AI_PlayerSpawningPositionGroup GAO
+    inline constexpr uintptr_t kMarkerType  = 0x90; // uint32_t
+} // namespace DeployMarkerOff
+
 /// Weapon catalog / default loadout table offsets ([AICLASS+0x771000])
 namespace LoadoutMgrOff {
     inline constexpr uintptr_t kLoadedWpnCount     = 0x1C; // int32_t
@@ -497,9 +555,10 @@ namespace ObjectiveOff {
 
 /// AI_EntityGameTypeObject / AI_UsableObject offsets (vt +0x6D7200)
 namespace UsableObjOff {
-    inline constexpr uintptr_t kState      = 0x164; // uint32_t
+    inline constexpr uintptr_t kState      = 0x164; // uint32_t (0x01=active, 0x02=team1CanUse, 0x04=team2CanUse, 0x08/0x10=sticky latches)
     inline constexpr uintptr_t kUserNetVar = 0x168; // NetVar<u16>
     inline constexpr uintptr_t kUserHandle = 0x174; // uint16_t (current interacting player handle)
+    inline constexpr uintptr_t kFlags1D8   = 0x1D8; // uint32_t (bit 0 = usable enabled/present)
 } // namespace UsableObjOff
 
 /// cScoreboardStatsManager layout offsets
@@ -508,6 +567,11 @@ namespace ScoreboardOff {
     inline constexpr size_t    kSlotStride  = 0x38;
     inline constexpr size_t    kSlotCount   = 16;
 } // namespace ScoreboardOff
+
+/// AI_NetworkManager offsets ([AICLASS+0x770FFC])
+namespace AiNetMgrOff {
+    inline constexpr uintptr_t kFlags9E = 0x9E; // uint16_t: 0x04=SessionHost, 0x08=ElectedMatchHost, 0x10=IsOnline, 0x20=IsMatchHostAuthority
+} // namespace AiNetMgrOff
 
 struct EntityTypeVector {
     uint32_t capacity;
