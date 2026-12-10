@@ -1,17 +1,19 @@
 ```yaml
-schema: grfs-pvp-bots-handoff/v1
-version: "v0.36.1-alpha"
-status: "early-alpha-developer-preview"
+schema: grfs-pvp-bots-handoff/v2
+version: "v0.37.0-alpha"
+status: "alpha-2pc-and-headless-verified"
 target_binary: "Future Soldier DX11.exe (PC v1.8 Uplay) + AICLASS_PC_F.dll"
 architecture: "Scheme A — Host-only in-process synthetic PVP players + native engine actuators"
-testing_scope: "Single-PC only (extremely limited coverage; 2-PC / remote human joiner testing still required)"
+testing_scope: "2-PC Host+Remote Client verified (Win+Mac/CrossOver) + automated headless multi-map & DLC regression"
 dx9_support: false
 standalone_asi: true
+default_ai_policy: 10
 reserved_hotkeys: ["VK_F5 (Cross-Com Enhanced / FutureSoldierFix overlay)"]
 primary_hotkey: "VK_F8 (DX11 Bot Console UI)"
+debug_marker_hotkey: "VK_F1 (Always-on 3D diagnostic snapshot -> GRFS_PvpBots.log)"
 ```
 
-# GRFS PvP AI Bots — Structured Developer & AI Handoff (`v0.36.1-alpha`)
+# GRFS PvP AI Bots — Structured Developer & AI Handoff (`v0.37.0-alpha`)
 
 This document is structured for rapid onboarding by human mod developers and AI coding assistants. Every RVA, struct offset, calling convention, and bug post-mortem below has been verified against `Future Soldier DX11.exe` (preferred base `0x00400000`), `AICLASS_PC_F.dll` (preferred base `0x10000000`), and live runtime logs (`GRFS_PvpBots.log`).
 
@@ -22,14 +24,13 @@ This document is structured for rapid onboarding by human mod developers and AI 
 | Subsystem | Status | Verified Behavior | Known Gaps / Caveats |
 | :--- | :--- | :--- | :--- |
 | **ASI Loader & Startup** | Working (1 PC) | Standalone `GRFS_PvpBots.asi` (x86 C++20 `/MT`), zero dependency on `FutureSoldierFix.asi`; built-in idempotent PunkBuster disabler (`0x00479417`, `0x004799DC`) | DX11 v1.8 only; 4GB LAA patch on `Future Soldier DX11.exe` strongly recommended to prevent OOM with 11 bots |
-| **Pre-Match Hosted Lobby Injection** | Working (1 PC) | Injects up to 11 synthetic `SES_cl_Manager_LHHM` slots `(hostPeerId, localSubIdx=1..11)`, triggers natural min-player countdown, survives lobby -> match transition | Remote client rendering of pre-match lobby bots on real 2-PC setups is unverified |
-| **6v6 Spawning, Weapons & Scoreboard** | Working (1 PC) | Synthetic `cNetPlayer` (`type_id=28`) + `AI_EntityPlayer` (`type_id=8/27`), native class weapons, scoreboard sync, killfeed, auto-respawn (`Shift+F7` manual) | Custom spawns on unseen DLC/multiplayer maps need broader playtesting |
-| **Combat, Perception & NavMesh** | Alpha (Single PC) | DX11 `moQueryRayCast` LOS, acoustic perception, smoothed aim (`vt[+0x21C]`), real PVP ballistics (`vt[+0x90/+0x94]`), reload (`0x09`), weapon swap (`0x0B`), grenades (`0x12`), NavMesh `TaskPathFind`, `Action 0x10/0x11/0x2D` crossings/ladders | Edge cases remain on complex map geometry, railings, stairs, prone hitboxes, and ally/enemy CQB crowding |
-| **Cover System (`Action 0x87`)** | Alpha (Single PC) | Queries baked `cCoverManager`, snaps without `Action 0x23` freeze, hides crouched behind low cover, peaks/fires, aligns normals | Needs further tuning against awkward wall angles & cover-to-cover transitions |
-| **Game Modes & Objectives** | Partial (Conflict only) | Conflict mode (`cGameModeConflict` + `AI_UsableObject` + `Action 0x46` + `CommitUseCompleted`) works on tested maps | **Saboteur, Decoy, Siege** objective logic not yet implemented |
-| **Post-Match Return to Lobby** | Working (1 PC) | Survives full Lobby -> Match -> Scoreboard -> Return-to-Lobby loop (`v0.35.3` WString fix) | Repeated multi-round endurance across all maps/modes still needs testing |
-| **Multi-PC / Remote Client Sync** | **UNVERIFIED** | Earlier VM LAN test encountered disconnects; P2P Lighthouse replication for bots has not been verified in 2-PC testing on `v0.35–v0.36.1` | **Highest priority (`P0`) for next developer!** |
-| **DX11 Standalone UI (`F8`)** | Working (1 PC) | English default + live EN/ZH toggle, mouse + keyboard navigation, top toast notifications | English strings added in `v0.36`; may need minor layout polish across resolutions |
+| **Pre-Match Hosted Lobby Injection** | Working (2-PC) | Injects up to 11 synthetic `SES_cl_Manager_LHHM` slots `(hostPeerId, localSubIdx=1..11)`, supports multiplayer lobby bots (`AllowLobbyBotsInMultiplayer`), pins match host to lobby host (`PinMatchHostToLobbyHost`), auto-triggers countdown | Remote clients may see host-injected bots in custom lobby UI or directly on match start depending on lobby sync timing |
+| **2-PC Remote Client Replication** | **Verified (Win + Mac)** | Host wraps `AI_EntityPlayer::vf[19]`, `vt[+0x94] OnPostNetSerialize`, `vt[+0x3EC] CcUpdate`, `vt[+0x408] ActionSync`, and marks `kHeadElemNetVar`/`kHeadVariantNetVar` dirty (`0x19FC10`) so **unpatched** remote clients render bot heads, animations & gunfire | Broad >2-PC / high-latency WAN stress testing still recommended |
+| **Permanent Secondary Spawns & Anti-Camp** | Verified (`Pipeline`, `Riot`) | `EnforcePermanentSecondarySpawns` activates all secondary `AI_PlayerSpawningPositionGroup` entries via `SetActive(1)` (`0x26A780`), visible to unpatched clients in `cMenuRespawn`/`TacMap`; `RefreshTeamBaseZones` locked to primary bases only | Mode-specific spawn phases outside Conflict need testing |
+| **Tactical AI `V1–V10` (`AiPolicy=10` default)** | Verified (A/B + DLC) | **3A dynamic spatial spread cone** (`Spine2` chest target, grace period, angular-velocity penalty, convergence, exposure, max-2 Attack Tokens / 3.0x suppression cone), `RIF`/`SCT`/`ENG` personas, 50% `GrenadeFirst` 1-throwable variant, `Action 0x87` cover (`80–92%` cover kills), V10 `35s` hot-spawn cooldown, `5.5s` counter-wave rally, `45s` death-centroid repulsion | Staircase/catwalk geometry & multi-mode objectives still benefit from wider map sweeps |
+| **Conflict Objectives & Headless AutoTest** | Verified (Zero-Token) | Multi-terminal Conflict (`cGameModeConflict` + `Action 0x46` + `CommitUseCompleted`), terminal switch/re-capture, 360° hacker escort ring; `src/autotest/` runs DirectInput macro + C++ telemetry (no vision tokens) with `spawnMetrics` & `_replay.json` | **Saboteur, Decoy, Siege** objective brains not yet implemented |
+| **Post-Match Return to Lobby** | Working | Survives full Lobby -> Match -> Scoreboard -> Return-to-Lobby loop (`v0.35.3` WString fix); watchdog exits cleanly on natural match end | Extended multi-hour endurance still open |
+| **DX11 Standalone UI (`F8`) & `F1` Marker** | Working | English default + live EN/ZH toggle, mouse + keyboard navigation, top toast notifications; **`F1` diagnostic snapshot always enabled** | Per-language/UI INI persistence optional (`P2`) |
 
 ---
 
@@ -42,7 +43,8 @@ This document is structured for rapid onboarding by human mod developers and AI 
 - [src/core/logger.hpp](../src/core/logger.hpp), `src/core/logger.cpp` — Thread-safe `GRFS_PvpBots.log` writer.
 - [src/game/managers.hpp](../src/game/managers.hpp) — All verified `AICLASS_PC_F.dll` RVAs, `Future Soldier DX11.exe` VAs, struct offsets, posture bitmasks, and action IDs.
 - [src/probe/pvp_probe.cpp](../src/probe/pvp_probe.cpp) — Runtime supervisor, hooks, pre-match lobby `SES_cl_Manager_LHHM` injection, spawn pipeline (native `0x052C90` + DX11 raycast validation), WString pool management, PunkBuster guard, hotkey polling, UI bridge.
-- [src/bot/bot_controller.cpp](../src/bot/bot_controller.cpp) — Main-thread Bot AI loop (`TickMainThread`): perception, DX11 raycast LOS, NavMesh pathing, stuck/slope/vault handling (`AUTO_VAULT`), cover (`Action 0x87`), grenade throws (`0x12`), weapon swap (`0x0B`), Conflict terminal hacking (`0x46`), aiming & firing, and `[COVER_REC]` F1 coordinate recorder.
+- [src/bot/bot_controller.cpp](../src/bot/bot_controller.cpp), [src/bot/bot_controller.hpp](../src/bot/bot_controller.hpp) — Main-thread Bot AI loop (`TickMainThread`), `V1–V10` tactical brains (`botAiPolicy = 10` default): 3A dynamic spatial cone + max-2 Attack Tokens, DX11 vertical/prone LOS, NavMesh + capsule separation/tangle break, `Action 0x87` cover, `0x12` grenades, `0x46` Conflict hacking, V9–V10 spawn-danger & counter-wave interfaces, and always-on `[USER_MARK]` (`F1`) snapshotting.
+- [src/autotest/self_test.hpp](../src/autotest/self_test.hpp), [src/autotest/self_test.cpp](../src/autotest/self_test.cpp) — Zero-vision-token headless self-test harness (`GRFS_AUTOTEST=1`), NullRender GPU skip, DirectInput macro runner, locomotion anomaly detectors (`STUCK_MOVE_1S`, `SPIN_LOOP`), A/B combat metrics, `spawnMetrics`, and `_replay.json` spatial export.
 - [src/ui/bot_overlay.hpp](../src/ui/bot_overlay.hpp), [src/ui/bot_overlay.cpp](../src/ui/bot_overlay.cpp) — Standalone `IDXGISwapChain::Present` DX11 overlay (`F8` menu + toasts + EN/ZH rendering via GDI offscreen `CanvasBuffer`).
 
 ### Reverse-Engineering Knowledge Base (`re/` & `docs/`)
@@ -52,6 +54,7 @@ This document is structured for rapid onboarding by human mod developers and AI 
 - [re/objectives.md](../re/objectives.md) — Conflict objective state, `Action 0x46`, `NavPathParams::InitProfile`, native crossings/ladders.
 - [re/AI_CAPABILITY_MATRIX.md](../re/AI_CAPABILITY_MATRIX.md) — Engine AI capabilities and native SP/PVP actuator matrix.
 - [docs/HISTORY.md](HISTORY.md) — Chronological test & fix log.
+- [docs/AI_SELFTEST.md](AI_SELFTEST.md) — AI headless/low-cost automated blind self-test & multi-map 3-pass regression suite ([`scripts/run_ai_map_suite.ps1`](../scripts/run_ai_map_suite.ps1), zero impact on players).
 
 ---
 
@@ -74,68 +77,78 @@ This document is structured for rapid onboarding by human mod developers and AI 
    - Picks map spawn via `PickMapSpawnPoint`: calls native `AICLASS+0x052C90(nullptr, targetTeam)` first, then falls back to `AI_SpawningPosManager`, validating every candidate through DX11 raycasts (floor below + headroom above) to reject void/underground points.
    - Spawns `AI_EntityPlayer` body via `SpawnReplicatedGAO(bank=0x37, elem=0x64, ownerPeerId=0xFF)` (using `0xFF` so `DX11+0xA51AC0` never marks the Bot as the local player's camera/controller!), sets team/allegiance/character class skin & randomized head, binds `cNetPlayer <-> AI_EntityPlayer`, and registers on `cScoreboardStatsManager`.
 
-### 3.3 Bot AI Controller (`BotController::TickMainThread`)
-- **Perception:** Enemy detection within `VisionFovDeg` + DX11 `moQueryRayCast` (`0x009A19E0`) chest/head LOS, plus sound alerts (gunshots, sprinting, explosions, ally shouts) and Sensor Grenade outlines (`IntelElement::HandleMsg5B`).
-- **Navigation:** `ApiTable[+0x2D14]` (`TaskPathFind`, `Profile 2`), 360-degree whisker/feeler steering, friendly right-hand yielding/cover-seat preservation (`v0.32`), native crossings (`Action 0x10/0x11`), native ladders (`Action 0x2D`), and slope-guarded `AUTO_VAULT` (`v0.36`).
-- **Combat:** Distance-scaled aim smoothing, class-varied weapons (`RIF` / `SCT` / `ENG`), `cWeapon::Trigger` + `SpawnBullet`, native `Action 0x09` reload, `Action 0x0B` weapon swap, `Action 0x12` grenade flush against camped targets, and `Action 0x87` cover peek/hide.
+### 3.3 Bot AI Controller (`BotController::TickMainThread`, `V10` Default)
+- **3A Spatial Cone & Attack Token Director:** Aims at `Spine2` chest center (`targetHead` only if head-only peeked); computes live cone from First-Shot Grace Period, target angular velocity, sustained-fire convergence, and cover exposure ratio. Global director grants max **2 Attack Tokens** (`other shooters` get `3.0x` suppressive spread cone). Accuracy parameters stay strictly locked across `V1–V10`.
+- **Perception, Personas & Throwables:** Vision FOV + 180° awareness reduction, acoustic alerts, Sensor Grenade outlines, vertical/prone bone-7 raycasts; distinct `RIF` / `SCT` (longer range/narrower cone) / `ENG` personas, plus `50%` per-life `GrenadeFirst` variant (`1` throwable/life) and sight-lost cover flush (`0.95s` when counter-pushing).
+- **Navigation & Stuck Recovery:** `ApiTable[+0x2D14]` (`TaskPathFind`, `Profile 2`), 360° whisker steering, close `<0.92m` capsule separation & `850ms` yield cap, `ORBIT_BREAK` / `TANGLE_BREAK` real 3D anchor rerouting, native crossings (`0x10`/`0x11`), native ladders (`0x2D` with `900ms` settle), `AUTO_VAULT`, and `VOID_FALL_KILL` (`z < minRefZ - 8.5m` for `4.0s`).
+- **Permanent Secondary Spawns & V10 Anti-Camp Counter-Attack (`botAiPolicy = 10`):**
+  - `EnforcePermanentSecondarySpawns` activates all secondary deployment groups (`SetActive(1)` at `0x26A780`) from `matchState 4..7`; `PickMapSpawnPoint` skips dead enemies and scores safe buffers (`>= 30–32m`), applies `35s` hot-spawn cooldowns on wiped groups, and latches a `5.5s` `rallySecondaryGrp` (`TryLatchRallySecondaryGroup`) so losing squads counter-attack together instead of trickling 1-by-1.
+  - `counterPush` boosts target priority on base/spawn campers, penalizes covers inside clustered `45s` death centroids, and speeds up cover bounding (`220ms`).
 
 ---
 
 ## 4. Critical Engine Invariants & Crash Post-Mortems (DO NOT REPEAT)
 
-1. **`AICLASS_PC_F.dll` Same-Base Reload & WString Pool Exhaustion (`v0.35.3`)**
+1. **2-PC Remote Animation Desync & Headless Bot Meshes (`v0.36.2`–`v0.37.0`)**
+   - *Trap:* Redirecting only `AI_EntityPlayer::vf[19]` (`UpdateRemote -> UpdateLocal`) left bots sliding backward/sideways with missing head meshes on remote clients, because `OnPostNetSerialize` (`vt[+0x94]`), `UpdateCharacterController` (`vt[+0x3EC]`), and `SyncActions` (`vt[+0x408]`) gate NetMove/ActionList serialization on the local-player flag, and `+0x4B88`/`+0x4B78` head NetVars needed dirty marking; host election (`vt[+0x10C]`) could also migrate host off the Bot PC on match start.
+   - *Rule:* Keep all 3 replication vtable wrappers, `kMarkNetVarDirty` (`0x19FC10`) calls, and `PinMatchHostToLobbyHost = true` enabled.
+2. **Primary Base vs Secondary Deployment Group Zone Bleed (`v0.37.0`)**
+   - *Trap:* Activating mid-map Secondary Deployment Locations caused `RefreshTeamBaseZones` to expand enemy No-Go Zones across the entire midfield, triggering false `BASE_LEASH` retreats.
+   - *Rule:* Filter `RefreshTeamBaseZones` strictly to child GAOs belonging to `AI_PlayerSpawningPositionGroup`s with `kDefaultActive != 0`.
+3. **Synthetic Mid-Air Escape Goals & Ladder Floor-Clipping (`v0.37.0`)**
+   - *Trap:* Generating synthetic horizontal `botPos + esc * 14m` patrol goals on elevated catwalks kept bots orbiting (`ORBIT_BREAK`); ending `ladderActive` after `250ms` clipped bots through floors (`z = -10.37`).
+   - *Rule:* Break tangles/orbits using real 3D NavMesh anchors (`hasPatrolGoal = false`), require `>= 900ms` settle on `ladderActive`, and retain `VOID_FALL_KILL`.
+4. **`config.cpp` Policy Clamps & Watchdog Natural Match Exit**
+   - *Rule:* Keep `botAiPolicy` / `autoTestTeam*Policy` upper bounds in `src/core/config.cpp` synced with max policy (`10`); keep `WatchdogProc` handling natural `matchState != 7` match exits (`>= 2.5s` grace) so timed tests don't hang after an early round win.
+5. **`AICLASS_PC_F.dll` Same-Base Reload & WString Pool Exhaustion (`v0.35.3`)**
    - *Trap:* The game unloads and reloads `AICLASS_PC_F.dll` on menu/lobby/map transitions — frequently at the **exact same base address** (`0x10000000`).
    - *Post-mortem:* Returning to lobby after a match crashed at `AICLASS+0x2EF0` because `g_origFreeWStr` had been zeroed on reload while `EngineApi::vt[+0x54]` remained hooked, leaking every temporary WString in the fixed-size pool `[0x00FE9488]` until fatal pool exhaustion.
    - *Rule:* **Never** clear `g_origFreeWStr` while `EngineApi::vt[+0x54]` is hooked; retain `kEngineFreeWString = 0x00B9EC20` fallback; detect `AICLASS` reloads via its `.vtable` values rather than module base address alone, and always hold `Core::AiClassRef` around `AICLASS` reads.
-2. **Map-Load Stack Overflow in `AICLASS+0x93020` (`v0.35.1`)**
+6. **Map-Load Stack Overflow in `AICLASS+0x93020` (`v0.35.1`)**
    - *Trap:* `AICLASS+0x93020` calls `SES_cl_Manager_LHHM::vt[+0x64]` (`GetSlotsByPeer`) with only a **4-DWORD stack buffer** (`int32_t outSlots[4]`). With >4 injected lobby bots sharing `hostPeerId`, writing 11 slot indices corrupts the stack and crashes at `EXE+0x651B2B`.
    - *Rule:* Keep the permanent EXE vtable hook on `vt[+0x64]` using a local 16-DWORD buffer and filtering `localSubIdx >= 1` for `AICLASS` callers.
-3. **Instant 5-Second Empty-Team Victory Forfeit (`v0.35.2`)**
+7. **Instant 5-Second Empty-Team Victory Forfeit (`v0.35.2`)**
    - *Trap:* `Adversarial\GameMode\Initial Empty Team Allowed Time` (`AICLASS+0x716B64`) defaults to **`5` seconds**. If bots deploy after `matchState == 7` begins, the match immediately ends in Victory before enemy bots spawn.
    - *Rule:* Raise `AICLASS+0x716B64` to `120u` early (`matchState >= 4`), hook `AI_NetworkManager` at `matchState >= 4`, settle only `300ms`, and **always queue Enemy bots before Ally bots**.
-4. **30-Second Bot Auto-Kick (`PingHostKicker` / `MaxIdleTime`)**
+8. **30-Second Bot Auto-Kick (`PingHostKicker` / `MaxIdleTime`)**
    - *Rule:* Zero `AICLASS+0x72690C` (`kEnablePingHostKicker = 0`), `AICLASS+0x7268E0` (`kMaxIdleTime = 0`), and `rulesMgr+0x354 = 0` on every match load.
-5. **NEVER Start `Action 0x23` (`cActionCoverEnter`) on Bots**
+9. **NEVER Start `Action 0x23` (`cActionCoverEnter`) on Bots**
    - *Trap:* `[ent+0x33E0]` (`cPlayerCover*`) is `nullptr` on Bots, so `Action 0x23` never finishes, permanently trapping bots in a spin-in-place state.
    - *Rule:* Drive cover strictly via `EnterCover` + `SetCurrentCoverHeight` + `AlignToCoverNormal` + `SetCoverPosture` + **`Action 0x87`**.
-6. **Slope / Staircase `AUTO_VAULT` Clipping (`v0.36`)**
-   - *Rule:* Do NOT trigger `AUTO_VAULT` (`Action 0x10`) unless the bot is genuinely stuck (`consecStuckCount >= 1 || stuckTimerSec >= 0.45f`), Z-delta indicates flat ground (no stairs/ramps), and a far-side vertical open-air raycast (`Z+1.40 -> Z+0.38` at `1.55m` ahead) is clear + solid floor exists below.
-7. **PunkBuster Conflict**
-   - *Rule:* Keep `[General] DisablePunkBuster = true` (idempotent hook at `0x00479417` and `0x004799DC` on `Future Soldier DX11.exe`).
-8. **Hotkey Isolation**
-   - *Rule:* **Never bind `VK_F5`** (reserved for Cross-Com Enhanced / FutureSoldierFix overlay). Bot UI uses **`VK_F8`**.
+10. **Slope / Staircase `AUTO_VAULT` Clipping (`v0.36`)**
+    - *Rule:* Do NOT trigger `AUTO_VAULT` (`Action 0x10`) unless the bot is genuinely stuck (`consecStuckCount >= 1 || stuckTimerSec >= 0.45f`), Z-delta indicates flat ground (no stairs/ramps), and a far-side vertical open-air raycast (`Z+1.40 -> Z+0.38` at `1.55m` ahead) is clear + solid floor exists below.
+11. **PunkBuster Conflict**
+    - *Rule:* Keep `[General] DisablePunkBuster = true` (idempotent hook at `0x00479417` and `0x004799DC` on `Future Soldier DX11.exe`).
+12. **Hotkey Isolation**
+    - *Rule:* **Never bind `VK_F5`** (reserved for Cross-Com Enhanced / FutureSoldierFix overlay). Bot UI uses **`VK_F8`**.
 
 ---
 
 ## 5. Prioritized Roadmap for Next Developers
 
-1. **`[P0]` Two-PC Multiplayer & Remote Client Replication (`Lighthouse` / P2P Sync)**
-   - Verify what remote human clients actually see when joining a Bot-hosted match (lobby list sync, entity animations, gunfire/projectiles, damage/hitmarkers, scoreboard kills/deaths, match end).
-   - Investigate why an earlier LAN VM test disconnected on match start (`cNetRulesManager` / `NET_cl_Server_LHHM` / `Lighthouse::RSServer` packet serialization).
-2. **`[P1]` Broad Multi-Map & Multi-Mode Testing**
-   - Stress-test `PickMapSpawnPoint` (`0x052C90` + DX11 raycasts) and staircase/railing navigation across every vanilla + DLC PVP map.
-   - Implement objective brains for **Saboteur**, **Decoy**, and **Siege** (`re/objectives.md` notes `CommitUseCompleted` already handles mode bytes `1..7, 10`).
-3. **`[P2]` Tactical AI & Combat Polish**
-   - Fix prone target hitbox / aim-low compensation against prone human players.
-   - Improve cover-to-cover flanking, suppression behavior, and post-vault / post-ladder recovery.
-4. **`[P3]` Optional Enhancements**
-   - Persistent saving of `UiLanguage` changes from `F8` back to `GRFS_PvpBots.ini`.
-   - DX9 RVA porting (currently low priority due to DX9 32-bit VA space pressure).
+1. **`[P0]` Additional Game-Mode Objective Brains (Saboteur / Decoy / Siege)**
+   - Conflict (`cGameModeConflict` + terminal rotation/steal) is verified end-to-end across vanilla & DLC maps; extend `BotController` for **Saboteur**, **Decoy**, and **Siege** (`re/objectives.md` already documents `CommitUseCompleted` mode bytes `1..7, 10`).
+2. **`[P1]` Full 18-Map V10 Regression Sweep & >2-PC Endurance Testing**
+   - Run `scripts\run_ai_map_suite.ps1 -RunsPerMap 3 -DurationSec 120` with `AiPolicy=10` across all 18 vanilla + DLC maps (`configs\autotest_conflict_maps.json`).
+   - Run multi-hour >2-PC WAN/LAN sessions (Win + Linux/Mac Proton/CrossOver clients) to stress-test `Lighthouse` replication under packet loss.
+3. **`[P2]` Tactical Polish & INI Persistence**
+   - Persist live `F8` menu toggles (`UiLanguage`, `AiPolicy`, `AlwaysEnableSecondarySpawns`) back to `GRFS_PvpBots.ini`.
+   - DX9 RVA porting (low priority due to 32-bit DX9 VA headroom limits).
 
 ---
 
-## 6. Build, Deploy & Live Debugging Workflow
+## 6. Build, Deploy, Self-Test & Live Debugging Workflow
 
-### Build & Deploy
-- Open an x86-capable Visual Studio 2022 environment (CMake handles generator selection `-G "Visual Studio 17 2022" -A Win32`).
-- Run:
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_and_deploy.ps1 -GameRoot "C:\Path\To\GRFS"
-  ```
+### Build, Deploy & Packaging
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_and_deploy.ps1 -GameRoot "C:\Path\To\GRFS"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_releases.ps1 -Version "v0.37.0"
+```
 
-### Logging & `F1` Coordinate Marker Workflow
-- Output log: `<GameRoot>\GRFS_PvpBots.log` (tags: `INIT`, `PB`, `LOBBY`, `PREP_ROSTER`, `SPAWN_POS`, `ROSTER`, `BOT_AI`, `COVER_REC`, `ERR`).
-- To capture exact 3D map coordinates where a Bot gets stuck or clips:
-  1. Press **`F8`** -> set **`Debug Recorder / F1 Marker`** to **`[ ON ]`**.
-  2. Stand at the problem spot in-game and press **`F1`** (writes `USER MARK` world position, nearest cover/objective, and recent bot navigation states to `GRFS_PvpBots.log`).
-  3. Set `DebugHotkeysEnabled = true` in `GRFS_PvpBots.ini` only if you also need `F9` (manager/entity snapshot), `F10` (250ms spawn/despawn monitor), or `F11` (hex dump).
+### Zero-Vision-Token Headless Self-Test
+See [`docs/AI_SELFTEST.md`](AI_SELFTEST.md) for single-map (`run_ai_selftest.ps1`), `-Team1Policy`/`-Team2Policy` A/B evolution, and 18-map regression (`run_ai_map_suite.ps1`).
+
+### Logging & Always-On `F1` Coordinate Marker Workflow
+- Output log: `<GameRoot>\GRFS_PvpBots.log` (tags: `INIT`, `PB`, `LOBBY`, `PREP_ROSTER`, `SEC_SPAWN`, `SPAWN_POS`, `ROSTER`, `BOT_AI`, `USER_MARK`, `AUTOTEST`, `ERR`).
+- **`F1`** is always active in live matches: stand near any issue and press **`F1`** to write `[USER_MARK]` player coords + all live bots' 3D positions, states, cover IDs, and ally distances into `GRFS_PvpBots.log`.
+- Set `DebugHotkeysEnabled = true` in `GRFS_PvpBots.ini` only if you also need `F9` (snapshot), `F10` (250ms monitor), or `F11` (hex dump).
