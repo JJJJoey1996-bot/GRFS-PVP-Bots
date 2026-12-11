@@ -1,5 +1,7 @@
 #include "bot/bot_controller.hpp"
+#include "ai/brain_host.hpp"
 #include "autotest/self_test.hpp"
+#include "autotest/human_recorder.hpp"
 #include "core/logger.hpp"
 #include "core/mem.hpp"
 #include "game/managers.hpp"
@@ -112,6 +114,7 @@ struct BotAiState {
     bool        loggedMoveDiag = false;
     bool        loggedLateMoveDiag = false;
     bool        loggedOutOfAmmo = false;
+    uint8_t     dryWeaponSlotMask = 0u;
     bool        hasInitPos     = false;
     float       initPos[3]{};
     uint32_t    prngState      = 0x13572468u;
@@ -314,6 +317,10 @@ struct BotAiState {
     bool        interactCompletedSent  = false;
     uint32_t    objDiagLogsLeft        = 16;
 
+    // V11 modular brain bridge state
+    bool        v11CoverMiss           = false;
+    ULONGLONG   v11LastCoverMissMs     = 0;
+
     void ResetForEntity(uintptr_t ent, uint32_t slotIdx) noexcept {
         boundEntity    = ent;
         armedAtMs      = 0;
@@ -332,6 +339,7 @@ struct BotAiState {
         loggedMoveDiag = false;
         loggedLateMoveDiag = false;
         loggedOutOfAmmo = false;
+        dryWeaponSlotMask = 0u;
         hasInitPos     = false;
         initPos[0] = initPos[1] = initPos[2] = 0.0f;
         prngState = 0x9E3779B9u ^ (slotIdx * 0x45D9F3Bu) ^ static_cast<uint32_t>(ent);
@@ -529,6 +537,8 @@ struct BotAiState {
         peakInteractAnimProg   = 0.0f;
         interactCompletedSent  = false;
         objDiagLogsLeft        = 16;
+        v11CoverMiss           = false;
+        v11LastCoverMissMs     = 0;
     }
 };
 
@@ -594,6 +604,7 @@ std::atomic<bool>   g_coverRecResetReq{false};
 std::atomic<bool>   g_resetRequested{false};
 std::atomic<uintptr_t> g_lastAiBase{0};
 BotAiState          g_states[kMaxBotSlots]{};
+Ai::BrainHost       g_brainHost{};
 LARGE_INTEGER       g_qpcFreq{};
 LARGE_INTEGER       g_qpcLast{};
 bool                g_qpcInit = false;
@@ -2269,6 +2280,8 @@ struct ActorAudioTrack {
     ULONGLONG lastShotMs = 0;
     ULONGLONG lastSprintMs = 0;
     float     pos[3]{};
+    float     vel[3]{};
+    ULONGLONG lastVelMs  = 0;
     bool      valid      = false;
 };
 
@@ -2447,14 +2460,14 @@ void RecordTeamDeathZone(uint32_t team,
     auto& tp = g_teamPressure[team];
     tp.recentWaveDeathMs[tp.recentWaveHead] = nowMs;
     tp.recentWaveHead = (tp.recentWaveHead + 1u) % 6u;
-    if ((nearPrimaryBase || lifeSec <= 16.0f || nearOwnSpawn) && attackerPos != nullptr) {
+    if ((nearPrimaryBase || lifeSec <= 28.0f || nearOwnSpawn) && attackerPos != nullptr) {
         tp.lastCamperPos[0] = attackerPos[0];
         tp.lastCamperPos[1] = attackerPos[1];
         tp.lastCamperPos[2] = attackerPos[2];
         tp.hasLastCamper = true;
         tp.lastCamperMs = nowMs;
     }
-    if (spawnGrp != 0u && (lifeSec <= 14.0f || nearOwnSpawn)) {
+    if (spawnGrp != 0u && (lifeSec <= 28.0f || nearOwnSpawn)) {
         const ULONGLONG hotUntil = nowMs + 35000ull;
         int replaceIdx = -1;
         ULONGLONG oldestUntil = hotUntil;
@@ -2506,7 +2519,7 @@ bool IsTeamUnderSpawnPressure(uint32_t team,
         if (age <= 45000ull) {
             ++teamDeaths45s;
             if (e.nearPrimaryBase) ++primaryDeaths45s;
-            if (e.lifeSec <= 14.0f) ++earlyDeaths45s;
+            if (e.lifeSec <= 26.0f) ++earlyDeaths45s;
         }
     }
     const auto& enMem = g_teamDeathMem[enemyTeam];
@@ -2647,6 +2660,8 @@ void UpdateWorldStimulusBus(uintptr_t aiBase,
                     tr->activeSlot = 0xFFFFFFFFu;
                     tr->lastShotMs = 0ull;
                     tr->lastSprintMs = 0ull;
+                    tr->vel[0] = tr->vel[1] = tr->vel[2] = 0.0f;
+                    tr->lastVelMs = 0ull;
                     break;
                 }
             }
@@ -2665,12 +2680,31 @@ void UpdateWorldStimulusBus(uintptr_t aiBase,
                     tr->activeSlot = 0xFFFFFFFFu;
                     tr->lastShotMs = 0ull;
                     tr->lastSprintMs = 0ull;
+                    tr->vel[0] = tr->vel[1] = tr->vel[2] = 0.0f;
+                    tr->lastVelMs = 0ull;
                     break;
                 }
             }
         }
         if (!tr) continue;
 
+        if (tr->valid && tr->lastVelMs != 0ull && nowMs > tr->lastVelMs) {
+            const float vdt = static_cast<float>(nowMs - tr->lastVelMs) * 0.001f;
+            if (vdt > 0.005f && vdt < 0.50f) {
+                const float vx = (actors[a].pos[0] - tr->pos[0]) / vdt;
+                const float vy = (actors[a].pos[1] - tr->pos[1]) / vdt;
+                const float vz = (actors[a].pos[2] - tr->pos[2]) / vdt;
+                const float sp = std::sqrt(vx * vx + vy * vy + vz * vz);
+                if (sp <= 15.0f) {
+                    tr->vel[0] = tr->vel[0] * 0.5f + vx * 0.5f;
+                    tr->vel[1] = tr->vel[1] * 0.5f + vy * 0.5f;
+                    tr->vel[2] = tr->vel[2] * 0.5f + vz * 0.5f;
+                }
+            }
+        } else {
+            tr->vel[0] = tr->vel[1] = tr->vel[2] = 0.0f;
+        }
+        tr->lastVelMs = nowMs;
         tr->valid = true;
         tr->team = actors[a].team;
         tr->pos[0] = actors[a].pos[0];
@@ -4025,8 +4059,9 @@ uintptr_t SelectTargetEntityV1(uintptr_t aiBase,
 
     const size_t maxLosCands = (botPolicy >= 3u) ? 6u : 4u;
     const size_t losN = std::min<size_t>(candCount, maxLosCands);
+    const ULONGLONG losRefreshMs = (botPolicy >= 11u) ? 150ull : 220ull;
     bool needRefreshLos = (st.v1LastMultiLosMs == 0ull) ||
-                          (nowMs >= st.v1LastMultiLosMs && (nowMs - st.v1LastMultiLosMs) >= 220ull) ||
+                          (nowMs >= st.v1LastMultiLosMs && (nowMs - st.v1LastMultiLosMs) >= losRefreshMs) ||
                           (st.lastTargetEnt == 0u);
     if (!needRefreshLos) {
         for (size_t k = 0; k < losN; ++k) {
@@ -4126,7 +4161,7 @@ uintptr_t SelectTargetEntityV1(uintptr_t aiBase,
     const float clampedFovDeg = std::clamp(cfg.botVisionFovDeg, 70.0f, 125.0f);
     const float primaryHalfCos = std::cos((clampedFovDeg * 0.5f) * 0.0174532925f);
 
-    const float maxScoreDist = (selfBot.classId == 1u) ? 95.0f : 65.0f;
+    const float maxScoreDist = (std::max)(120.0f, cfg.botEngageRangeMeters);
     size_t bestIdx = 0u;
     float bestScore = -1e9f;
     for (size_t k = 0; k < candCount; ++k) {
@@ -5721,13 +5756,15 @@ bool SelectBestTacticalCover(size_t slotIdx,
         float peekPos[3]{ standPos[0], standPos[1], standPos[2] };
         bool peekClear = false;
 
+        const float enemyElevation = targetPos[2] - standPos[2];
         bool isTier2Shelter = false;
         if (isDx11 && exeBase != 0 && !g_losDisabledByErr) {
-            // 1. Tucked shelter check: wall must physically block tucked eye from enemy
+            // 1. Tucked shelter check: wall must physically block tucked eye from enemy (raise probe for high-ground threats)
+            const float lowTuckedZ = (enemyElevation > 1.5f) ? 0.98f : 0.78f;
             const float shelterEye[3]{
                 standPos[0] + outNx * 0.08f,
                 standPos[1] + outNy * 0.08f,
-                standPos[2] + ((physIsHigh != 0u) ? 1.35f : 0.78f)
+                standPos[2] + ((physIsHigh != 0u) ? 1.35f : lowTuckedZ)
             };
             bool shelterClear = true;
             if (SehCheckLosDx11(exeBase, shelterEye, targetEyePos, botGao, targetGao, &shelterClear, &hits, &handle, &rayExc) &&
@@ -5817,7 +5854,14 @@ bool SelectBestTacticalCover(size_t slotIdx,
         }
 
         float score = -1.8f * distToBot + 25.0f * dotThreat;
-        if (physIsHigh == 0u) score += 8.0f;
+        if (enemyElevation > 1.5f) {
+            if (physIsHigh != 0u) score += 12.0f;
+        } else if (physIsHigh == 0u) {
+            score += 8.0f;
+        }
+        if (allowShelterFallback && distToBot > 7.5f) {
+            score -= 1.2f * (distToBot - 7.5f);
+        }
         if (excludeCoverId != 0xFFFFFFFFu && distToBot >= 5.0f && distToBot <= 16.0f) score += 14.0f;
 
         if (botPolicy < 2u) {
@@ -5932,6 +5976,26 @@ bool SelectBestTacticalCover(size_t slotIdx,
                         }
                     }
                     score -= (std::min)(crossfirePen, 15.0f);
+                }
+                if (botPolicy >= 11u && !isTier2Shelter && enemyPositions != nullptr && enemyCount >= 2u) {
+                    int flankCnt = 0;
+                    int protCnt = 0;
+                    for (size_t e = 0; e < enemyCount; ++e) {
+                        const float oex = enemyPositions[e][0] - info.pos[0];
+                        const float oey = enemyPositions[e][1] - info.pos[1];
+                        const float oez = std::fabs(enemyPositions[e][2] - info.pos[2]);
+                        if (oez > 6.0f) continue;
+                        const float oeDist = std::sqrt(oex * oex + oey * oey);
+                        if (oeDist < 0.8f || oeDist > 32.0f) continue;
+                        const float oDot = threatNx * (oex / oeDist) + threatNy * (oey / oeDist);
+                        if (oDot < -0.10f) ++flankCnt;
+                        else if (oDot >= 0.15f) ++protCnt;
+                    }
+                    if (flankCnt > 0) {
+                        score -= 32.0f * static_cast<float>(flankCnt);
+                    } else if (protCnt >= 2) {
+                        score += 18.0f;
+                    }
                 }
 
                 // V3 Pillar 3: Fast snap to close firing cover + safe approach & Engineer survivability
@@ -6566,6 +6630,14 @@ void SetEnabled(bool enabled) noexcept {
     g_enabled.store(enabled, std::memory_order_release);
 }
 
+void SetPluginsDirectory(const std::wstring& pluginsDir) noexcept {
+    g_brainHost.SetPluginsDirectory(pluginsDir);
+}
+
+void ShutdownBrainHost() noexcept {
+    g_brainHost.Shutdown();
+}
+
 bool IsEnabled() noexcept {
     return g_enabled.load(std::memory_order_acquire);
 }
@@ -7006,8 +7078,8 @@ SpawnDangerEval EvaluateSpawnCandidate(uint32_t team,
             const float distW = sameGrp ? 1.0f : (1.0f - std::sqrt(distSq) / 28.0f);
             const float w = decay * std::clamp(distW, 0.25f, 1.0f);
             eval.deathHeat += w;
-            if (e.lifeSec <= 14.0f || sameGrp) {
-                eval.earlyDeathHeat += w * (e.lifeSec <= 14.0f ? 1.5f : 0.75f);
+            if (e.lifeSec <= 26.0f || sameGrp) {
+                eval.earlyDeathHeat += w * (e.lifeSec <= 26.0f ? 1.5f : 0.75f);
             }
         }
     }
@@ -7099,6 +7171,46 @@ uintptr_t TryLatchRallySecondaryGroup(uint32_t team,
     return 0u;
 }
 
+bool IsTeamSpawnPressured(uint32_t team, uint64_t nowMs) noexcept {
+    return IsTeamUnderSpawnPressure(team, nowMs, nullptr, nullptr, nullptr, false);
+}
+
+bool IsPosInEnemyBaseZoneSafe(uint32_t myTeam, const float pos[3]) noexcept {
+    return IsPosInEnemyBaseZone(myTeam, pos, nullptr);
+}
+
+bool IsPosInNonMissionKillZoneSafe(uintptr_t aiBase, const float pos[3], uint32_t team) noexcept {
+    const uintptr_t effAi = aiBase ? aiBase : g_lastAiBase.load(std::memory_order_acquire);
+    if (!effAi || !pos || (team != 1u && team != 2u)) return false;
+    return SehIsPosInNonMissionKillZone(effAi, pos, team);
+}
+
+bool IsPosOutsideMapEnvelopeSafe(const float pos[3]) noexcept {
+    if (!pos) return false;
+    if (!g_baseZones.team[1].valid || !g_baseZones.team[2].valid) return false;
+    const TeamBaseZone& z1 = g_baseZones.team[1];
+    const TeamBaseZone& z2 = g_baseZones.team[2];
+    const float envMinX = (std::min)(z1.minX, z2.minX) - 95.0f;
+    const float envMaxX = (std::max)(z1.maxX, z2.maxX) + 95.0f;
+    const float envMinY = (std::min)(z1.minY, z2.minY) - 95.0f;
+    const float envMaxY = (std::max)(z1.maxY, z2.maxY) + 95.0f;
+    const float envMinZ = (std::min)(z1.center[2], z2.center[2]) - 28.0f;
+    const float envMaxZ = (std::max)(z1.center[2], z2.center[2]) + 28.0f;
+    return (pos[0] < envMinX || pos[0] > envMaxX ||
+            pos[1] < envMinY || pos[1] > envMaxY ||
+            pos[2] < envMinZ || pos[2] > envMaxZ);
+}
+
+bool IsBotSafeForSquadSpawn(size_t slotIdx, uint64_t nowMs) noexcept {
+    if (slotIdx >= kMaxBotSlots) return false;
+    const BotAiState& st = g_states[slotIdx];
+    if (st.boundEntity == 0u) return false;
+    if (st.hasLiveContact || st.triggerHeld || st.isInteractingObj || st.inOutOfAreaZone) return false;
+    if (st.lastDmgMs != 0ull && nowMs >= st.lastDmgMs && (nowMs - st.lastDmgMs) < 4500ull) return false;
+    if (st.lastSeenTargetMs != 0ull && nowMs >= st.lastSeenTargetMs && (nowMs - st.lastSeenTargetMs) < 4000ull) return false;
+    return true;
+}
+
 void PrepareBotRemoval(size_t slotIdx, uintptr_t aiBase) noexcept {
     if (slotIdx >= kMaxBotSlots) return;
     BotAiState& st = g_states[slotIdx];
@@ -7122,6 +7234,132 @@ void PrepareBotRemoval(size_t slotIdx, uintptr_t aiBase) noexcept {
         SehStopMove(ent, relAi);
     }
     st.ResetForEntity(0, static_cast<uint32_t>(slotIdx));
+}
+
+size_t CollectV11EnemySamples(uintptr_t aiBase,
+                              const BotSlotView& selfBot,
+                              const BotAiState& st,
+                              const BotSlotView* bots,
+                              size_t botCount,
+                              uintptr_t localPlayerEnt,
+                              const ActiveObjectiveInfo* myObj,
+                              const BotAiState* allStates,
+                              size_t stateCount,
+                              ULONGLONG nowMs,
+                              Perception::EnemySample outSamples[Perception::kMaxTrackedEnemies]) noexcept {
+    size_t count = 0u;
+    auto addSample = [&](uintptr_t candEnt) {
+        if (!candEnt || candEnt == selfBot.entity || count >= Perception::kMaxTrackedEnemies) return;
+        for (size_t k = 0u; k < count; ++k) {
+            if (outSamples[k].entity == candEnt) return;
+        }
+        if (!ValidatePlayerEntity(candEnt, aiBase) || !IsEntityAlive(candEnt)) return;
+        uint32_t candTeam = 0u;
+        Core::SafeRead(candEnt + Game::PlayerOff::kTeam, candTeam);
+        if (selfBot.team != 0u && candTeam != 0u && candTeam == selfBot.team) return;
+
+        float candPos[3]{};
+        if (!SehReadEntityPos(candEnt, aiBase, candPos)) return;
+
+        Perception::EnemySample s{};
+        s.entity = candEnt;
+        s.pos[0] = candPos[0];
+        s.pos[1] = candPos[1];
+        s.pos[2] = candPos[2];
+        Core::SafeRead(candEnt + Game::PlayerOff::kHealth2, s.hp);
+
+        uint32_t tgtDes2258 = 0u;
+        Core::SafeRead(candEnt + Game::PlayerOff::kPostureDesiredMask, tgtDes2258);
+        s.isProne = (tgtDes2258 & (0x1000u | 0x800u)) != 0u;
+        s.isCrouched = (tgtDes2258 & 0x02u) != 0u;
+
+        uint16_t candCov = 0u;
+        Core::SafeRead(candEnt + Game::PlayerOff::kCoverFlagsCurr, candCov);
+        s.inCover = (candCov & 1u) != 0u;
+
+        // Pull multi-LOS cache from SelectTargetEntityV1 (zero extra raycasts)
+        for (size_t m = 0u; m < 6u; ++m) {
+            if (st.v1CandEnt[m] == candEnt) {
+                s.losClear = st.v1CandLos[m];
+                break;
+            }
+        }
+        if (!s.losClear && candEnt == st.lastTargetEnt) {
+            s.losClear = st.cachedLosClear;
+        }
+
+        // Pull velocity & acoustic flags from g_actorAudio
+        for (const auto& tr : g_actorAudio) {
+            if (tr.valid && tr.ent == candEnt) {
+                s.vel[0] = tr.vel[0];
+                s.vel[1] = tr.vel[1];
+                s.vel[2] = tr.vel[2];
+                s.shotRecent = (tr.lastShotMs != 0ull && nowMs >= tr.lastShotMs && (nowMs - tr.lastShotMs) <= 650ull);
+                s.sprintRecent = (tr.lastSprintMs != 0ull && nowMs >= tr.lastSprintMs && (nowMs - tr.lastSprintMs) <= 450ull);
+                break;
+            }
+        }
+
+        if (myObj && myObj->valid) {
+            uint16_t candHandle = 0u;
+            Core::SafeRead(candEnt + Game::EntityOff::kHandle, candHandle);
+            if (myObj->currentUserHandle != 0u && candHandle == myObj->currentUserHandle) {
+                s.isObjectiveUser = true;
+            }
+            const float odx = candPos[0] - myObj->pos[0];
+            const float ody = candPos[1] - myObj->pos[1];
+            if ((odx * odx + ody * ody) <= (16.0f * 16.0f)) {
+                s.nearObjective = true;
+            }
+        }
+
+        if (allStates && bots && stateCount > 0u) {
+            const size_t n = (std::min)(botCount, stateCount);
+            for (size_t m = 0u; m < n; ++m) {
+                if (bots[m].team == selfBot.team && bots[m].entity != selfBot.entity &&
+                    allStates[m].lastTargetEnt == candEnt) {
+                    s.allyTargeting = true;
+                    break;
+                }
+            }
+        }
+
+        if (selfBot.team == 1u || selfBot.team == 2u) {
+            const auto& tp = g_teamPressure[selfBot.team];
+            if (tp.hasLastCamper && nowMs >= tp.lastCamperMs && (nowMs - tp.lastCamperMs) <= 28000ull) {
+                const float cdx = candPos[0] - tp.lastCamperPos[0];
+                const float cdy = candPos[1] - tp.lastCamperPos[1];
+                if ((cdx * cdx + cdy * cdy) <= (22.0f * 22.0f)) {
+                    s.isCamper = true;
+                }
+            }
+        }
+
+        outSamples[count++] = s;
+    };
+
+    addSample(localPlayerEnt);
+    if (bots) {
+        for (size_t j = 0u; j < botCount; ++j) {
+            addSample(bots[j].entity);
+        }
+    }
+    uintptr_t entMgr = 0;
+    if (Core::SafeRead(aiBase + Game::AiRva::kEntityManagerPtr, entMgr) && entMgr) {
+        Game::EntityTypeVector playerVec{};
+        const uintptr_t vecAddr = entMgr + Game::EntityMgrOff::kTypeVecsBase +
+                                  (Game::EntityMgrOff::kPlayerTypeId - 1u) * Game::EntityMgrOff::kTypeVecStride;
+        if (Core::SafeRead(vecAddr, playerVec) && playerVec.count > 0 && playerVec.dataPtr) {
+            const uint32_t maxP = std::min<uint32_t>(playerVec.count, 32u);
+            for (uint32_t p = 0; p < maxP; ++p) {
+                uintptr_t candEnt = 0;
+                if (Core::SafeRead(playerVec.dataPtr + p * sizeof(uintptr_t), candEnt) && candEnt) {
+                    addSample(candEnt);
+                }
+            }
+        }
+    }
+    return count;
 }
 
 void TickMainThread(uintptr_t aiBase,
@@ -7152,6 +7390,7 @@ void TickMainThread(uintptr_t aiBase,
         g_coverConsecFailures = 0;
         g_coverDisabledByErr = false;
         g_baseZones = MatchBaseZones{};
+        g_brainHost.ResetAll();
         ResetAttackTokens();
         ResetWorldStimulusBus();
     }
@@ -7163,6 +7402,11 @@ void TickMainThread(uintptr_t aiBase,
     const size_t clampedCount = std::min(botCount, kMaxBotSlots);
     const float dt = ComputeDeltaSeconds();
     const ULONGLONG nowMs = GetTickCount64();
+    if (AutoTest::IsEnabled()) {
+        const bool forceReload = AutoTest::ConsumeBrainReloadRequest();
+        g_brainHost.PollHotReload(forceReload, nowMs);
+        AutoTest::SetBrainReloadStatus(g_brainHost.ReloadCount(), g_brainHost.IsExternalDllLoaded());
+    }
     PruneAttackTokens(bots, clampedCount, nowMs);
 
     if (!IsEnabled()) {
@@ -7262,6 +7506,52 @@ void TickMainThread(uintptr_t aiBase,
         }
     }
     UpdateWorldStimulusBus(aiBase, bots, clampedCount, localPlayerEnt, localTeam, nowMs);
+    HumanRecorder::HumanSample recHuman{};
+    HumanRecorder::BotSample   recBots[kMaxBotSlots]{};
+    float                      recHumanDmgDelta = 0.0f;
+    static float               s_prevHumanHp = -1.0f;
+    if (HumanRecorder::IsActive()) {
+        if (localPlayerEnt && ValidatePlayerEntity(localPlayerEnt, aiBase)) {
+            recHuman.valid = true;
+            recHuman.alive = IsEntityAlive(localPlayerEnt);
+            recHuman.team = localTeam;
+            Core::SafeRead(localPlayerEnt + Game::PlayerOff::kHealth2, recHuman.hp);
+            if (!recHuman.alive) recHuman.hp = 0.0f;
+            if (recHuman.alive && hasLocalPlayerPos) {
+                recHuman.pos[0] = localPlayerPos[0];
+                recHuman.pos[1] = localPlayerPos[1];
+                recHuman.pos[2] = localPlayerPos[2];
+                SehReadEntityDir(localPlayerEnt, aiBase, recHuman.facing);
+                uint16_t hCov = 0u;
+                uint32_t hDes2258 = 0u;
+                Core::SafeRead(localPlayerEnt + Game::PlayerOff::kCoverFlagsCurr, hCov);
+                Core::SafeRead(localPlayerEnt + Game::PlayerOff::kPostureDesiredMask, hDes2258);
+                recHuman.inCover = (hCov & 1u) != 0u;
+                recHuman.isProne = (hDes2258 & (0x1000u | 0x800u)) != 0u;
+                recHuman.isCrouched = (hDes2258 & 0x02u) != 0u;
+                recHuman.isSprinting = (hDes2258 & 0x4000u) != 0u;
+                Core::SafeRead(localPlayerEnt + Game::PlayerOff::kActiveWeaponSlot, recHuman.activeSlot);
+                if (const uintptr_t hWpn = SehGetActiveWeapon(localPlayerEnt, aiBase)) {
+                    Core::SafeRead(hWpn + Game::WeaponOff::kMagAmmo, recHuman.magAmmo);
+                }
+                for (const auto& tr : g_actorAudio) {
+                    if (tr.valid && tr.ent == localPlayerEnt) {
+                        recHuman.speed = std::sqrt(tr.vel[0] * tr.vel[0] + tr.vel[1] * tr.vel[1] + tr.vel[2] * tr.vel[2]);
+                        recHuman.shotRecent = (tr.lastShotMs != 0ull && nowMs >= tr.lastShotMs && (nowMs - tr.lastShotMs) <= 650ull);
+                        break;
+                    }
+                }
+                if (s_prevHumanHp > 0.0f && recHuman.hp < s_prevHumanHp - 0.5f) {
+                    recHumanDmgDelta = s_prevHumanHp - recHuman.hp;
+                }
+                s_prevHumanHp = recHuman.hp;
+            } else {
+                s_prevHumanHp = recHuman.alive ? recHuman.hp : -1.0f;
+            }
+        } else {
+            s_prevHumanHp = -1.0f;
+        }
+    }
     if (!IsCoverTestMode()) {
         SehFindActiveConflictObjective(aiBase, 1u, teamObj[1]);
         SehFindActiveConflictObjective(aiBase, 2u, teamObj[2]);
@@ -7287,7 +7577,15 @@ void TickMainThread(uintptr_t aiBase,
                 const float dyO = teamObj[t].pos[1] - bPos[1];
                 const float distO = std::sqrt(dxO * dxO + dyO * dyO);
                 float score = distO;
-                if (bots[k].classId == 2u) score -= 8.0f; // Engineer class preference
+                if (distO <= 7.5f) {
+                    score -= 16.0f;
+                    if (bots[k].classId == 2u) score -= 3.5f;
+                } else if (bots[k].classId == 2u) {
+                    score -= (distO <= 16.0f) ? 8.0f : 3.5f; // Engineer class preference when nearby
+                }
+                if (distO > 12.0f && g_states[k].tacState == TacticalState::CoverAdsFire) {
+                    score += 12.0f;
+                }
                 if (g_states[k].isInteractingObj) score -= 10.0f;
                 if (score < bestPickScore) {
                     secondPickScore = bestPickScore;
@@ -7333,6 +7631,113 @@ void TickMainThread(uintptr_t aiBase,
             teamEnemyPos[oppTeam][idx][0] = localPlayerPos[0];
             teamEnemyPos[oppTeam][idx][1] = localPlayerPos[1];
             teamEnemyPos[oppTeam][idx][2] = localPlayerPos[2];
+        }
+    }
+
+    if (!IsCoverTestMode()) {
+        for (uint32_t t = 1u; t <= 2u; ++t) {
+            const uint32_t opp = (t == 1u) ? 2u : 1u;
+            Ai::DirectorBotMember teamMembers[kMaxBotSlots]{};
+            size_t teamMemberCnt = 0u;
+            bool anyTeamBotV11 = false;
+            bool allyHackingTeam = false;
+            for (size_t k = 0u; k < clampedCount; ++k) {
+                if (bots[k].team != t) continue;
+                const uint8_t pol = AutoTest::IsEnabled()
+                    ? AutoTest::GetEffectiveTeamPolicy(bots[k].team, static_cast<uint8_t>(cfg.botAiPolicy))
+                    : static_cast<uint8_t>(cfg.botAiPolicy);
+                if (pol >= 11u) anyTeamBotV11 = true;
+                Ai::DirectorBotMember& dm = teamMembers[teamMemberCnt++];
+                dm.valid = true;
+                dm.slotIdx = static_cast<uint32_t>(k);
+                dm.classId = bots[k].classId;
+                dm.isInteracting = g_states[k].isInteractingObj;
+                if (dm.isInteracting) allyHackingTeam = true;
+                dm.inCounterPush = g_botSpawnMeta[k].valid && (nowMs < g_botSpawnMeta[k].counterPushUntilMs);
+                dm.alive = bots[k].entity && ValidatePlayerEntity(bots[k].entity, aiBase) &&
+                           IsEntityAlive(bots[k].entity) && SehReadEntityPos(bots[k].entity, aiBase, dm.pos);
+            }
+            if (AutoTest::IsEnabled() && teamMemberCnt > 0u) {
+                const uint8_t auditPol = AutoTest::GetEffectiveTeamPolicy(t, static_cast<uint8_t>(cfg.botAiPolicy));
+                const bool objUnlockedFree = teamObj[t].valid && (teamObj[t].usableEnt != 0u) && !teamObj[t].usableLocked &&
+                                             (teamObj[t].currentUserHandle == 0u);
+                const bool humanOwns = (localTeam == t && localHandle != 0u && teamObj[t].valid &&
+                                        teamObj[t].currentUserHandle == localHandle);
+                float minEnemyObj = 1e6f;
+                for (size_t e = 0u; e < teamEnemyCount[t]; ++e) {
+                    const float edx = teamEnemyPos[t][e][0] - teamObj[t].pos[0];
+                    const float edy = teamEnemyPos[t][e][1] - teamObj[t].pos[1];
+                    const float d = std::sqrt(edx * edx + edy * edy);
+                    if (d < minEnemyObj) minEnemyObj = d;
+                }
+                float minAllyObj = 1e6f;
+                bool hackerMovingOrActive = allyHackingTeam;
+                for (size_t m = 0u; m < teamMemberCnt; ++m) {
+                    if (!teamMembers[m].alive) continue;
+                    const float adx = teamMembers[m].pos[0] - teamObj[t].pos[0];
+                    const float ady = teamMembers[m].pos[1] - teamObj[t].pos[1];
+                    const float d = std::sqrt(adx * adx + ady * ady);
+                    if (d < minAllyObj) minAllyObj = d;
+                    if (!hackerMovingOrActive && static_cast<int>(teamMembers[m].slotIdx) == designatedHackerSlot[t]) {
+                        const auto& hSt = g_states[teamMembers[m].slotIdx];
+                        if (hSt.isInteractingObj) {
+                            hackerMovingOrActive = true;
+                        } else if (d <= 14.0f && hSt.tacState == TacticalState::Patrol && hSt.hasPatrolGoal) {
+                            const float gdx = hSt.patrolGoalPos[0] - teamObj[t].pos[0];
+                            const float gdy = hSt.patrolGoalPos[1] - teamObj[t].pos[1];
+                            if ((gdx * gdx + gdy * gdy) <= (3.0f * 3.0f)) {
+                                hackerMovingOrActive = true;
+                            }
+                        }
+                    }
+                }
+                AutoTest::ObserveTeamObjectiveAuditTick(
+                    t, auditPol, objUnlockedFree, humanOwns, minEnemyObj, minAllyObj, hackerMovingOrActive, dt);
+            }
+            if (anyTeamBotV11 && teamMemberCnt > 0u) {
+                Ai::TeamDirectorInput din{};
+                din.team = t;
+                din.obj.mode = Ai::GameModeKind::Conflict;
+                din.obj.myObjValid = teamObj[t].valid;
+                din.obj.myObjHasTerminal = (teamObj[t].usableEnt != 0u);
+                din.obj.myObjLocked = teamObj[t].usableLocked;
+                din.obj.myObjProgress = teamObj[t].progress;
+                din.obj.myObjPos[0] = teamObj[t].pos[0];
+                din.obj.myObjPos[1] = teamObj[t].pos[1];
+                din.obj.myObjPos[2] = teamObj[t].pos[2];
+                if (teamObj[t].valid && g_baseZones.team[t].valid) {
+                    const float odx = teamObj[t].pos[0] - g_baseZones.team[t].center[0];
+                    const float ody = teamObj[t].pos[1] - g_baseZones.team[t].center[1];
+                    din.obj.myObjNearOwnSpawn = (odx * odx + ody * ody) < (32.0f * 32.0f);
+                }
+                din.obj.enemyObjValid = teamObj[opp].valid;
+                din.obj.enemyObjPos[0] = teamObj[opp].pos[0];
+                din.obj.enemyObjPos[1] = teamObj[opp].pos[1];
+                din.obj.enemyObjPos[2] = teamObj[opp].pos[2];
+                if (teamObj[1].valid && teamObj[2].valid) {
+                    const float sdx = teamObj[1].pos[0] - teamObj[2].pos[0];
+                    const float sdy = teamObj[1].pos[1] - teamObj[2].pos[1];
+                    din.obj.splitObjectives = (sdx * sdx + sdy * sdy) > (25.0f * 25.0f);
+                }
+                din.obj.humanOwnsTerminal = (localTeam == t && localHandle != 0u && teamObj[t].valid &&
+                                             teamObj[t].currentUserHandle == localHandle);
+                din.obj.allyHackingNow = allyHackingTeam || din.obj.humanOwnsTerminal;
+                din.ownBaseValid = g_baseZones.team[t].valid;
+                din.ownBaseCenter[0] = g_baseZones.team[t].center[0];
+                din.ownBaseCenter[1] = g_baseZones.team[t].center[1];
+                din.ownBaseCenter[2] = g_baseZones.team[t].center[2];
+                din.enemyBaseValid = g_baseZones.team[opp].valid;
+                din.enemyBaseCenter[0] = g_baseZones.team[opp].center[0];
+                din.enemyBaseCenter[1] = g_baseZones.team[opp].center[1];
+                din.enemyBaseCenter[2] = g_baseZones.team[opp].center[2];
+                din.teamUnderPressure = IsTeamUnderSpawnPressure(t, nowMs, din.camperPos, &din.hasCamperPos, nullptr, true);
+                din.preferredHackerSlot = designatedHackerSlot[t];
+                din.members = teamMembers;
+                din.memberCount = teamMemberCnt;
+                din.dangerGrid = nullptr; // BrainHost injects its own DangerGrid instance
+                din.nowMs = nowMs;
+                g_brainHost.UpdateTeamDirector(din);
+            }
         }
     }
 
@@ -7390,10 +7795,9 @@ void TickMainThread(uintptr_t aiBase,
         const BotSlotView& bot = bots[i];
         BotAiState& st = g_states[i];
         const uintptr_t ent = bot.entity;
-        const uint8_t botPolicy = static_cast<uint8_t>(
-            AutoTest::IsEnabled()
-                ? ((bot.team == 1u) ? cfg.autoTestTeam1Policy : ((bot.team == 2u) ? cfg.autoTestTeam2Policy : 0u))
-                : cfg.botAiPolicy);
+        const uint8_t botPolicy = AutoTest::IsEnabled()
+            ? AutoTest::GetEffectiveTeamPolicy(bot.team, static_cast<uint8_t>(cfg.botAiPolicy))
+            : static_cast<uint8_t>(cfg.botAiPolicy);
         sbUserIds[i] = bot.userId;
         if (sbUserIds[i] == 0u && ent) {
             Core::SafeRead(ent + Game::PlayerOff::kUserId, sbUserIds[i]);
@@ -7413,6 +7817,7 @@ void TickMainThread(uintptr_t aiBase,
                 SehStopBotTerminalInteraction(aiBase, st.boundEntity, st.interactUsableEnt, st.interactUsableHandle, nullptr);
             }
             st.ResetForEntity(ent, static_cast<uint32_t>(i));
+            g_brainHost.ResetBot(static_cast<uint32_t>(i), bot.classId);
         }
 
         if (!ent || !ValidatePlayerEntity(ent, aiBase)) {
@@ -7441,7 +7846,8 @@ void TickMainThread(uintptr_t aiBase,
                     if (hasBaseZone) {
                         const float bdx = deadPos[0] - g_baseZones.team[bot.team].center[0];
                         const float bdy = deadPos[1] - g_baseZones.team[bot.team].center[1];
-                        if ((bdx * bdx + bdy * bdy) <= (32.0f * 32.0f)) {
+                        const float primaryCampR = (lifeSec <= 28.0f) ? 68.0f : 32.0f;
+                        if ((bdx * bdx + bdy * bdy) <= (primaryCampR * primaryCampR)) {
                             nearPrimaryBase = true;
                         }
                     }
@@ -7459,6 +7865,7 @@ void TickMainThread(uintptr_t aiBase,
                     RecordTeamDeathZone(bot.team, deadPos, nowMs,
                                         sm.valid ? sm.spawnGrp : 0u,
                                         lifeSec, nearPrimaryBase, atkPos, nearOwnSpawn);
+                    g_brainHost.RecordDeath(bot.team, deadPos, nowMs);
                     if (st.hasLastAttackerPos) {
                         RecordTeamKillLine(bot.team, st.coverId, deadPos, st.lastAttackerPos, st.lastAttackerCoverId, nowMs);
                     } else if (st.hasLastKnownTarget) {
@@ -7570,6 +7977,7 @@ void TickMainThread(uintptr_t aiBase,
             st.isGrenadeFirstVariant = false;
             st.throwableAmmoLeft = 1u;
             st.lifeStartMs = 0ull;
+            g_brainHost.ResetBot(static_cast<uint32_t>(i), bot.classId);
             if (AutoTest::IsEnabled()) {
                 AutoTest::ObserveBotMotion(
                     i, static_cast<uint8_t>(bot.team), bot.classId,
@@ -7578,6 +7986,17 @@ void TickMainThread(uintptr_t aiBase,
                 AutoTest::ObserveCombatPostureTick(
                     i, static_cast<uint8_t>(bot.team), botPolicy,
                     false, false, 0u, false, dt, nowMs);
+            }
+            if (HumanRecorder::IsActive()) {
+                auto& rb = recBots[i];
+                rb.valid = true;
+                rb.slot = static_cast<uint32_t>(i);
+                rb.team = bot.team;
+                rb.classId = bot.classId;
+                rb.policy = botPolicy;
+                rb.alive = false;
+                rb.hp = 0.0f;
+                SehReadEntityPos(ent, aiBase, rb.pos);
             }
             continue;
         }
@@ -7675,7 +8094,7 @@ void TickMainThread(uintptr_t aiBase,
             classBurstPauseMult = 0.85f;
         }
         const float coneSkillScale = (cfg.botAimSpreadDeg <= 0.01f) ? 0.0f : std::clamp(cfg.botAimSpreadDeg / 1.35f, 0.50f, 2.50f);
-        const float effectiveEngageRange = std::min(135.0f, cfg.botEngageRangeMeters * classEngageMult);
+        const float effectiveEngageRange = (std::min)(500.0f, (cfg.botEngageRangeMeters >= 200.0f) ? cfg.botEngageRangeMeters : (cfg.botEngageRangeMeters * classEngageMult));
 
         // Track incoming damage so Bot suffers aim flinch, resets convergence, and can react to flank damage
         if (st.recentDmgAccum > 0.0f) {
@@ -7707,6 +8126,9 @@ void TickMainThread(uintptr_t aiBase,
         float botPos[3]{};
         if (!SehReadEntityPos(ent, aiBase, botPos)) {
             continue;
+        }
+        if (justTookDamage && (bot.team == 1u || bot.team == 2u)) {
+            g_brainHost.RecordDamage(bot.team, botPos, dmgDeltaThisTick, nowMs);
         }
 
         // Native enemy spawn-protection / non-mission OutOfAreaKillTimer enforcement
@@ -8113,7 +8535,7 @@ void TickMainThread(uintptr_t aiBase,
                                           botPos, st.patrolGoalPos, cfg.botUseNavMesh, nowMs, dt, moveDir);
                     uint32_t oldCap = 0;
                     SehSetMoveDir(ent, aiBase, moveDir, 0.72f, &oldCap);
-                    SehSetAimPos(ent, aiBase, moveDir[0], moveDir[1], 0.0f, 6.0f);
+                    SehSetAimPos(ent, aiBase, moveDir[0], moveDir[1], 0.0f, 0.0f);
                     SehSyncBotPosture(ent, aiBase, false, false, false, nullptr, nullptr);
                     st.moveStartMs = nowMs;
                     SehUpdateLocomotion(ent, aiBase, dt);
@@ -8275,7 +8697,7 @@ void TickMainThread(uintptr_t aiBase,
                     }
                     uint32_t oldCap = 0;
                     SehSetMoveDir(ent, aiBase, moveDir, moveSpeed, &oldCap);
-                    SehSetAimPos(ent, aiBase, moveDir[0], moveDir[1], 0.0f, 6.0f);
+                    SehSetAimPos(ent, aiBase, moveDir[0], moveDir[1], 0.0f, 0.0f);
                     SehSyncBotPosture(ent, aiBase, false, false, useRush, nullptr, nullptr, useCoverSwap);
                     st.rushPostureActive = useRush;
                     st.coverSwapPostureActive = useCoverSwap;
@@ -8382,7 +8804,7 @@ void TickMainThread(uintptr_t aiBase,
             } else if (st.coverTestPhase == 5u) {
                 // Phase 5: Native LT Cover ADS Aim (aim forward over/around cover wall along -coverOutNormal, then tuck back)
                 SehStopMove(ent, aiBase);
-                SehSetAimPos(ent, aiBase, -st.coverOutNormal[0], -st.coverOutNormal[1], 0.0f, 10.0f);
+                SehSetAimPos(ent, aiBase, -st.coverOutNormal[0], -st.coverOutNormal[1], 0.0f, 0.0f);
                 SehUpdateLocomotion(ent, aiBase, dt);
                 if (st.tacTimerSec <= 0.0f) {
                     uint32_t peekExc = 0;
@@ -8609,16 +9031,101 @@ void TickMainThread(uintptr_t aiBase,
         const bool isV8Plus = (botPolicy >= 8u);
         const bool isV9Plus = (botPolicy >= 9u);
         const bool isV10Plus = (botPolicy >= 10u);
+        const bool isV11Plus = (botPolicy >= 11u);
         const bool inCounterPush = isV9Plus && g_botSpawnMeta[i].valid && (nowMs < g_botSpawnMeta[i].counterPushUntilMs);
         float teamCamperPos[3]{};
         bool hasTeamCamperPos = false;
         const bool teamUnderPressure = isV9Plus && IsTeamUnderSpawnPressure(bot.team, nowMs, teamCamperPos, &hasTeamCamperPos, nullptr, isV10Plus);
         const bool endgameHold = isV8Plus && myObj.valid && myObj.usableLocked && (myObj.progress >= 60u);
         float distSq = 0.0f;
-        const uintptr_t targetEnt = isV1Plus
+        uintptr_t targetEnt = isV1Plus
             ? SelectTargetEntityV1(aiBase, isDx11, exeBase, cfg, bot, st, botPos, bots, clampedCount, localPlayerEnt, nowMs, distSq,
                                    botPolicy, &myObj, g_states, clampedCount, allyHackingNow)
             : SelectTargetEntity(aiBase, bot, botPos, bots, clampedCount, localPlayerEnt, distSq);
+
+        Perception::ThreatEval v11Threat{};
+        if (isV11Plus) {
+            Perception::EnemySample v11Enemies[Perception::kMaxTrackedEnemies]{};
+            const size_t v11EnemyCnt = CollectV11EnemySamples(
+                aiBase, bot, st, bots, clampedCount, localPlayerEnt, &myObj, g_states, clampedCount, nowMs, v11Enemies);
+            float preFacing[3]{};
+            const bool hasPreFacing = SehReadEntityDir(ent, aiBase, preFacing);
+
+            bool hasAllyCall = false;
+            float allyCallPos[3]{};
+            if (cfg.botAllyShoutMeters > 0.0f) {
+                for (size_t k = 0; k < clampedCount; ++k) {
+                    if (k == i || bots[k].team != bot.team || !g_states[k].hasLiveContact) continue;
+                    if (!bots[k].entity || !ValidatePlayerEntity(bots[k].entity, aiBase)) continue;
+                    float aPos[3]{};
+                    if (!SehReadEntityPos(bots[k].entity, aiBase, aPos)) continue;
+                    const float dxA = aPos[0] - botPos[0];
+                    const float dyA = aPos[1] - botPos[1];
+                    if ((dxA * dxA + dyA * dyA) <= (cfg.botAllyShoutMeters * cfg.botAllyShoutMeters)) {
+                        hasAllyCall = true;
+                        if (g_states[k].hasLastKnownTarget) {
+                            allyCallPos[0] = g_states[k].lastKnownTargetPos[0];
+                            allyCallPos[1] = g_states[k].lastKnownTargetPos[1];
+                            allyCallPos[2] = g_states[k].lastKnownTargetPos[2];
+                        } else {
+                            allyCallPos[0] = aPos[0];
+                            allyCallPos[1] = aPos[1];
+                            allyCallPos[2] = aPos[2];
+                        }
+                        break;
+                    }
+                }
+            }
+
+            bool hasExploStim = false;
+            float exploStimPos[3]{};
+            for (size_t hIdx = 0; hIdx < g_thrownHazardCount; ++hIdx) {
+                const float hdx = g_thrownHazards[hIdx].pos[0] - botPos[0];
+                const float hdy = g_thrownHazards[hIdx].pos[1] - botPos[1];
+                const float hdz = g_thrownHazards[hIdx].pos[2] - botPos[2];
+                if ((hdx * hdx + hdy * hdy + hdz * hdz) <= (cfg.botHearExploMeters * cfg.botHearExploMeters)) {
+                    hasExploStim = true;
+                    exploStimPos[0] = g_thrownHazards[hIdx].pos[0];
+                    exploStimPos[1] = g_thrownHazards[hIdx].pos[1];
+                    exploStimPos[2] = g_thrownHazards[hIdx].pos[2];
+                    break;
+                }
+            }
+
+            Perception::PerceptionInput pIn{};
+            pIn.selfPos = botPos;
+            pIn.selfFacing = hasPreFacing ? preFacing : nullptr;
+            pIn.inNativeCover = st.inNativeCover;
+            pIn.coverOutNormal = st.hasCover ? st.coverOutNormal : nullptr;
+            pIn.coverThreatDir = st.hasCover ? st.coverNormal : nullptr;
+            pIn.visionFovDeg = cfg.botVisionFovDeg;
+            pIn.engageRangeM = effectiveEngageRange;
+            pIn.closeSenseMaxM = cfg.botCloseSenseMeters;
+            pIn.hearGunshotM = cfg.botHearGunshotMeters;
+            pIn.hearSprintM = cfg.botHearSprintMeters;
+            pIn.justTookDamage = justTookDamage;
+            pIn.lastAttackerPos = st.hasLastAttackerPos ? st.lastAttackerPos : nullptr;
+            pIn.hasAllyCallout = hasAllyCall;
+            pIn.allyCalloutPos = hasAllyCall ? allyCallPos : nullptr;
+            pIn.hasExplosionStimulus = hasExploStim;
+            pIn.explosionPos = hasExploStim ? exploStimPos : nullptr;
+            pIn.currentTargetEnt = st.lastTargetEnt;
+            pIn.enemies = v11Enemies;
+            pIn.enemyCount = v11EnemyCnt;
+            pIn.dtSec = dt;
+            pIn.nowMs = nowMs;
+            pIn.botSeed = static_cast<uint32_t>(i) + 1u;
+
+            v11Threat = g_brainHost.EvaluatePerception(static_cast<uint32_t>(i), pIn);
+            if (v11Threat.bestTargetEnt != 0 &&
+                (v11Threat.bestTargetVisible || v11Threat.cqbFlankEmergency || targetEnt == 0)) {
+                targetEnt = v11Threat.bestTargetEnt;
+                distSq = v11Threat.bestTargetDist3d * v11Threat.bestTargetDist3d;
+            }
+            if (v11Threat.switchedForCqbFlank) {
+                AutoTest::OnTacticalDecision(9u);
+            }
+        }
         if (targetEnt != st.lastTargetEnt) {
             if (inCounterPush && targetEnt != 0 && (bot.team == 1u || bot.team == 2u)) {
                 float newTgtPos[3]{};
@@ -8644,6 +9151,11 @@ void TickMainThread(uintptr_t aiBase,
                     }
                 }
             }
+            if (targetEnt != 0 && (st.combatState == CombatState::BurstFire || st.combatState == CombatState::BurstPause)) {
+                ReleaseTriggerForState(st, aiBase, ent);
+                st.combatState = CombatState::Idle;
+                st.firstBurstAfterAcquire = true;
+            }
             st.lastTargetEnt = targetEnt;
             st.lastLosCheckMs = 0;
             st.cachedLosClear = true;
@@ -8666,6 +9178,9 @@ void TickMainThread(uintptr_t aiBase,
         bool hasTargetPos = false;
         bool targetIsProne = false;
         bool targetIsCrouched = false;
+        bool targetInCoverNow = false;
+        float targetHp = 100.0f;
+        bool targetIsDbno = false;
         float targetBasePos[3]{};
         float targetTorsoPos[3]{};
         float targetHeadPos[3]{};
@@ -8685,9 +9200,17 @@ void TickMainThread(uintptr_t aiBase,
             botEyePos[2] -= 0.06f;
         }
 
+        if (targetEnt) {
+            uint16_t tgtCov67C = 0u;
+            Core::SafeRead(targetEnt + Game::PlayerOff::kCoverFlagsCurr, tgtCov67C);
+            targetInCoverNow = (tgtCov67C & 1u) != 0u;
+            Core::SafeRead(targetEnt + Game::PlayerOff::kHealth2, targetHp);
+        }
+
         uintptr_t targetGao = 0;
         if (targetEnt && SehReadEntityPos(targetEnt, aiBase, targetBasePos)) {
             hasTargetPos = true;
+            targetIsDbno = (targetHp > 0.0f && targetHp <= 3.0f);
             if (st.hasLastTargetVelPos && dt > 1e-4f) {
                 const float rvx = (targetBasePos[0] - st.lastTargetVelPos[0]) / dt;
                 const float rvy = (targetBasePos[1] - st.lastTargetVelPos[1]) / dt;
@@ -8709,17 +9232,17 @@ void TickMainThread(uintptr_t aiBase,
             Core::SafeRead(targetEnt + Game::EntityOff::kGao, targetGao);
             uint32_t tgtDes2258 = 0u;
             Core::SafeRead(targetEnt + Game::PlayerOff::kPostureDesiredMask, tgtDes2258);
-            targetIsProne = (tgtDes2258 & (0x1000u | 0x800u)) != 0u;
-            targetIsCrouched = (tgtDes2258 & 0x02u) != 0u;
+            targetIsProne = targetIsDbno || ((tgtDes2258 & (0x1000u | 0x800u)) != 0u);
+            targetIsCrouched = !targetIsDbno && ((tgtDes2258 & 0x02u) != 0u);
             targetTorsoPos[0] = targetBasePos[0];
             targetTorsoPos[1] = targetBasePos[1];
-            targetTorsoPos[2] = targetBasePos[2] + (targetIsProne ? 0.26f : 1.10f);
+            targetTorsoPos[2] = targetBasePos[2] + (targetIsDbno ? 0.34f : (targetIsProne ? 0.26f : 1.10f));
             targetHeadPos[0]  = targetBasePos[0];
             targetHeadPos[1]  = targetBasePos[1];
-            targetHeadPos[2]  = targetBasePos[2] + (targetIsProne ? 0.34f : 1.48f);
+            targetHeadPos[2]  = targetBasePos[2] + (targetIsDbno ? 0.46f : (targetIsProne ? 0.34f : 1.48f));
             targetEyePos[0]   = targetBasePos[0];
             targetEyePos[1]   = targetBasePos[1];
-            targetEyePos[2]   = targetBasePos[2] + (targetIsProne ? 0.34f : 1.48f);
+            targetEyePos[2]   = targetBasePos[2] + (targetIsDbno ? 0.44f : (targetIsProne ? 0.34f : 1.48f));
 
             float bone7Pos[3]{};
             if (SehGetBonePos(targetEnt, aiBase, 7u, bone7Pos)) {
@@ -8728,7 +9251,17 @@ void TickMainThread(uintptr_t aiBase,
                 }
                 targetTorsoPos[0] = bone7Pos[0];
                 targetTorsoPos[1] = bone7Pos[1];
-                if (targetIsProne) {
+                if (targetIsDbno) {
+                    const float dbnoTorsoZ = std::clamp(bone7Pos[2] - 0.14f, targetBasePos[2] + 0.20f, targetBasePos[2] + 0.44f);
+                    const float dbnoHeadZ  = std::clamp(bone7Pos[2] - 0.04f, targetBasePos[2] + 0.26f, targetBasePos[2] + 0.54f);
+                    targetTorsoPos[2] = dbnoTorsoZ;
+                    targetHeadPos[0]  = bone7Pos[0];
+                    targetHeadPos[1]  = bone7Pos[1];
+                    targetHeadPos[2]  = dbnoHeadZ;
+                    targetEyePos[0]   = bone7Pos[0];
+                    targetEyePos[1]   = bone7Pos[1];
+                    targetEyePos[2]   = dbnoHeadZ - 0.02f;
+                } else if (targetIsProne) {
                     float torsoZ = bone7Pos[2] - 0.08f;
                     if (torsoZ > targetBasePos[2] + 0.44f) torsoZ = targetBasePos[2] + 0.44f;
                     if (torsoZ < targetBasePos[2] + 0.14f) torsoZ = targetBasePos[2] + 0.14f;
@@ -8736,6 +9269,9 @@ void TickMainThread(uintptr_t aiBase,
                     targetHeadPos[0] = bone7Pos[0];
                     targetHeadPos[1] = bone7Pos[1];
                     targetHeadPos[2] = bone7Pos[2] - 0.03f;
+                    targetEyePos[0] = bone7Pos[0];
+                    targetEyePos[1] = bone7Pos[1];
+                    targetEyePos[2] = bone7Pos[2] - 0.06f;
                 } else {
                     float torsoZ = bone7Pos[2] - 0.26f;
                     if (torsoZ > targetBasePos[2] + 1.26f) torsoZ = targetBasePos[2] + 1.26f;
@@ -8744,10 +9280,10 @@ void TickMainThread(uintptr_t aiBase,
                     targetHeadPos[0] = bone7Pos[0];
                     targetHeadPos[1] = bone7Pos[1];
                     targetHeadPos[2] = bone7Pos[2] - 0.04f;
+                    targetEyePos[0] = bone7Pos[0];
+                    targetEyePos[1] = bone7Pos[1];
+                    targetEyePos[2] = bone7Pos[2] - 0.06f;
                 }
-                targetEyePos[0] = bone7Pos[0];
-                targetEyePos[1] = bone7Pos[1];
-                targetEyePos[2] = bone7Pos[2] - 0.06f;
             }
 
             dx = targetTorsoPos[0] - botPos[0];
@@ -8786,15 +9322,6 @@ void TickMainThread(uintptr_t aiBase,
                                 (botFacing[1] / fLen2d) * (dy / dist2d);
                 }
             }
-        }
-
-        bool targetInCoverNow = false;
-        float targetHp = 100.0f;
-        if (targetEnt) {
-            uint16_t tgtCov67C = 0u;
-            Core::SafeRead(targetEnt + Game::PlayerOff::kCoverFlagsCurr, tgtCov67C);
-            targetInCoverNow = (tgtCov67C & 1u) != 0u;
-            Core::SafeRead(targetEnt + Game::PlayerOff::kHealth2, targetHp);
         }
 
         if (justTookDamage && (bot.team == 1u || bot.team == 2u)) {
@@ -9007,9 +9534,10 @@ void TickMainThread(uintptr_t aiBase,
             } else if (st.cachedAimAtHead) {
                 aimPt = targetHeadPos;
             }
-            const float adx = aimPt[0] - botEyePos[0];
-            const float ady = aimPt[1] - botEyePos[1];
-            const float adz = aimPt[2] - botEyePos[2];
+            const float* aimOriginPt = inCoverFirePose ? losCheckOrigin : botEyePos;
+            const float adx = aimPt[0] - aimOriginPt[0];
+            const float ady = aimPt[1] - aimOriginPt[1];
+            const float adz = aimPt[2] - aimOriginPt[2];
             const float alen = std::sqrt(adx * adx + ady * ady + adz * adz);
             if (alen > 1e-3f) {
                 baseAimDir[0] = adx / alen;
@@ -9031,9 +9559,12 @@ void TickMainThread(uintptr_t aiBase,
             st.peripheralDwellSec = 0.0f;
         }
         const bool inPeriphFov = (st.peripheralDwellSec >= 0.45f);
-        const float closeSenseCap = (std::min)(cfg.botCloseSenseMeters, 2.0f);
-        const bool heardClose = hasTargetPos && (dist3d <= closeSenseCap) &&
-                                (inPrimaryFov || (!targetIsCrouched && !targetIsProne && targetSpeed3d > 1.0f));
+        const float closeSenseCap = isV11Plus
+            ? std::clamp(cfg.botCloseSenseMeters, 3.5f, 10.0f)
+            : (std::min)(cfg.botCloseSenseMeters, 2.0f);
+        const bool heardClose = (isV11Plus && v11Threat.bestTargetCloseAware) ||
+                                (hasTargetPos && (dist3d <= closeSenseCap) &&
+                                 (inPrimaryFov || (!targetIsCrouched && !targetIsProne && targetSpeed3d > 1.0f)));
         bool heardThreat = false;
         bool heardDirectAudio = false;
         float threatAudioPos[3]{};
@@ -9109,20 +9640,19 @@ void TickMainThread(uintptr_t aiBase,
         }
 
         const bool isAlerted = (nowMs < st.alertUntilMs);
-        // Never allow non-FOV stimuli (alerted/gunshot/ally shout) to bypass FOV and snap 180 instantly.
-        const bool canPerceiveNow =
-            hasTargetPos &&
-            st.cachedLosClear &&
-            (dist3d <= effectiveEngageRange) &&
-            (inPrimaryFov || inPeriphFov || heardClose);
-
-        // Rear threat stimuli queue a delayed turn-to-investigate instead of instant omni-vision
+        // Rear threat stimuli queue a delayed turn-to-investigate instead of instant 180-deg lock/fire
         if (st.hasInvestigatePos && nowMs >= st.investigateUntilMs) {
             st.hasInvestigatePos = false;
         }
-        if (!inPrimaryFov && justTookDamage) {
-            st.investigateReadyMs = nowMs + 380ull + (static_cast<ULONGLONG>(i % 3u) * 80ull);
-            st.investigateUntilMs = nowMs + 3800ull;
+        const bool rearStimulus =
+            !inPrimaryFov && !inPeriphFov &&
+            (justTookDamage || heardClose ||
+             (isV11Plus && (v11Threat.cqbFlankEmergency || (v11Threat.bestTargetVisible && isAlerted))));
+        if (rearStimulus) {
+            if (!st.hasInvestigatePos || nowMs >= st.investigateUntilMs) {
+                st.investigateReadyMs = nowMs + 220ull + (static_cast<ULONGLONG>(i % 3u) * 50ull);
+                st.investigateUntilMs = nowMs + 3500ull;
+            }
             if (hasTargetPos) {
                 st.investigatePos[0] = targetBasePos[0];
                 st.investigatePos[1] = targetBasePos[1];
@@ -9134,7 +9664,7 @@ void TickMainThread(uintptr_t aiBase,
             }
             st.hasInvestigatePos = true;
             st.acquiredFromRear = true;
-        } else if (!canPerceiveNow && !st.hasLiveContact && heardDirectAudio && !st.hasInvestigatePos) {
+        } else if (!st.hasLiveContact && heardDirectAudio && !st.hasInvestigatePos) {
             st.investigateReadyMs = nowMs + 480ull + (static_cast<ULONGLONG>(i % 3u) * 110ull);
             st.investigateUntilMs = nowMs + 3500ull;
             st.investigatePos[0] = threatAudioPos[0];
@@ -9143,6 +9673,15 @@ void TickMainThread(uintptr_t aiBase,
             st.hasInvestigatePos = true;
             st.acquiredFromRear = true;
         }
+
+        const bool rearTurnReady = !st.hasInvestigatePos || (nowMs >= st.investigateReadyMs);
+        // Never allow non-FOV stimuli to acquire instantaneously; wait for startle delay + turn alignment
+        const bool canPerceiveNow =
+            hasTargetPos &&
+            st.cachedLosClear &&
+            (dist3d <= effectiveEngageRange) &&
+            (inPrimaryFov || inPeriphFov ||
+             (rearTurnReady && (heardClose || (isV11Plus && v11Threat.bestTargetVisible && isAlerted))));
 
         // Continuous dynamic spatial cone recovery & 3A acquisition / convergence tracking
         {
@@ -9154,7 +9693,7 @@ void TickMainThread(uintptr_t aiBase,
         }
         const ULONGLONG prevLastSeenMs = st.lastSeenTargetMs;
         if (canPerceiveNow) {
-            const bool freshAcquire = (!st.hasLiveContact) || (prevLastSeenMs == 0ull) ||
+            const bool freshAcquire = (prevLastSeenMs == 0ull) ||
                                       (nowMs >= prevLastSeenMs && (nowMs - prevLastSeenMs) > 1500ull);
             if (freshAcquire) {
                 st.targetAcquireTimeMs = nowMs;
@@ -9186,7 +9725,9 @@ void TickMainThread(uintptr_t aiBase,
             } else {
                 st.targetStationarySec = 0.0f;
             }
-            st.hasInvestigatePos = false;
+            if (inPrimaryFov || inPeriphFov) {
+                st.hasInvestigatePos = false;
+            }
             const float acqTau = (st.tacState == TacticalState::CoverAdsFire) ? 0.40f : (!st.inNativeCover ? 1.15f : 0.85f);
             st.acquireErrorDeg *= std::exp(-dt / acqTau);
             st.lastSeenTargetMs = nowMs;
@@ -9194,6 +9735,9 @@ void TickMainThread(uintptr_t aiBase,
             st.lastKnownTargetPos[1] = targetBasePos[1];
             st.lastKnownTargetPos[2] = targetBasePos[2];
             st.hasLastKnownTarget = true;
+            if (isV11Plus && (bot.team == 1u || bot.team == 2u)) {
+                g_brainHost.RecordEnemySighting(bot.team, targetBasePos, nowMs);
+            }
             if (nowMs + 4500ull > st.alertUntilMs) {
                 st.alertUntilMs = nowMs + 4500ull;
             }
@@ -9262,10 +9806,59 @@ void TickMainThread(uintptr_t aiBase,
             hasTargetPos && (st.lastSeenTargetMs != 0 && (nowMs - st.lastSeenTargetMs) <= 4000ull);
         const bool inCombatAwareness = canPerceiveNow || hasRecentTarget;
 
-        // Track how long target camps behind/in cover (decoupled from 4s shoot-memory window so grenades actually trigger!)
+        Ai::BrainCommand v11Cmd{};
+        if (isV11Plus) {
+            Ai::BotObservation obs{};
+            obs.botSlot = static_cast<uint32_t>(i);
+            obs.classId = bot.classId;
+            obs.botPos[0] = botPos[0];
+            obs.botPos[1] = botPos[1];
+            obs.botPos[2] = botPos[2];
+            obs.hp = curHp;
+            obs.inNativeCover = st.inNativeCover;
+            obs.isInteracting = st.isInteractingObj;
+            obs.inCombatAwareness = inCombatAwareness;
+            if (nearestHazardIdx >= 0 && nearestHazardDistSq < (5.5f * 5.5f)) {
+                obs.hasHazardNearby = true;
+                obs.hazardPos[0] = g_thrownHazards[nearestHazardIdx].pos[0];
+                obs.hazardPos[1] = g_thrownHazards[nearestHazardIdx].pos[1];
+                obs.hazardPos[2] = g_thrownHazards[nearestHazardIdx].pos[2];
+            }
+            if (bot.team == 1u || bot.team == 2u) {
+                obs.assignment = g_brainHost.GetRoleAssignment(bot.team, static_cast<uint32_t>(i));
+                if (obs.assignment.valid && obs.assignment.leaderSlot >= 0 &&
+                    static_cast<size_t>(obs.assignment.leaderSlot) < clampedCount) {
+                    const size_t lSlot = static_cast<size_t>(obs.assignment.leaderSlot);
+                    const uintptr_t lEnt = bots[lSlot].entity;
+                    if (lEnt && ValidatePlayerEntity(lEnt, aiBase) && IsEntityAlive(lEnt) &&
+                        SehReadEntityPos(lEnt, aiBase, obs.leaderPos)) {
+                        obs.hasLeader = true;
+                        obs.leaderInCover = g_states[lSlot].inNativeCover;
+                    }
+                }
+            }
+            obs.navFailedOrBlacklisted = (st.navFailCount >= 2u) || (st.consecStuckCount >= 2u) ||
+                                         (st.hasPatrolGoal && IsGoalBlacklisted(st, st.patrolGoalPos, nowMs));
+            if (st.navFailCount >= 2u && st.hasPatrolGoal) {
+                BlacklistGoal(st, st.patrolGoalPos, nowMs, 15000ull);
+            }
+            obs.coverUnavailable = st.v11CoverMiss;
+            st.v11CoverMiss = false;
+            obs.threat = v11Threat;
+            obs.dtSec = dt;
+            obs.nowMs = nowMs;
+
+            v11Cmd = g_brainHost.TickBot(static_cast<uint32_t>(i), obs);
+            if (v11Cmd.overwatchEvent) AutoTest::OnTacticalDecision(7u);
+            if (v11Cmd.audioSearchEvent) AutoTest::OnTacticalDecision(8u);
+            if (v11Cmd.macroGoalReachedEvent) AutoTest::OnTacticalDecision(10u);
+        }
+
+        // Track how long target camps behind/in cover or on elevated high ground (decoupled from 4s shoot-memory window)
         const bool targetKnownWithin14s =
             hasTargetPos && ((st.lastSeenTargetMs != 0 && (nowMs - st.lastSeenTargetMs) <= 14000ull) || isAlerted);
-        if (targetKnownWithin14s && (!canPerceiveNow || targetInCoverNow) && st.hasLastKnownTarget) {
+        const bool targetElevated = hasTargetPos && ((targetBasePos[2] - botPos[2]) >= 1.8f);
+        if (targetKnownWithin14s && (!canPerceiveNow || targetInCoverNow || targetElevated) && st.hasLastKnownTarget) {
             const float* trackPos = canPerceiveNow ? targetBasePos : st.lastKnownTargetPos;
             const float cdx = trackPos[0] - st.targetCampAnchor[0];
             const float cdy = trackPos[1] - st.targetCampAnchor[1];
@@ -9485,8 +10078,12 @@ void TickMainThread(uintptr_t aiBase,
         // --- Conflict Objective Terminal Interaction Check ---
         const bool immediateThreat = canPerceiveNow && (dist3d < ((isV8Plus && st.isInteractingObj) ? 9.5f : 11.5f));
         const bool recentlyDamaged = (nowMs < st.alertUntilMs) && ((st.alertUntilMs - nowMs) > 4500ull);
-        const float termMaxDist2d = st.isInteractingObj ? 2.15f : 1.35f;
-        const bool atTerminal = isDesignatedHacker && myObj.valid && myObj.usableEnt != 0u && !myObj.usableLocked &&
+        const float termMaxDist2d = st.isInteractingObj ? 2.25f : (isV11Plus ? 1.90f : 1.35f);
+        const bool opportunisticTerminal = isV11Plus && !allyHackingNow &&
+                                           myObj.valid && myObj.usableEnt != 0u && !myObj.usableLocked &&
+                                           (myObj.currentUserHandle == 0u) &&
+                                           (distToObj2d <= 2.10f) && (dzToObj <= 1.8f);
+        const bool atTerminal = (isDesignatedHacker || opportunisticTerminal) && myObj.valid && myObj.usableEnt != 0u && !myObj.usableLocked &&
                                 (distToObj2d <= termMaxDist2d) && (dzToObj <= 1.8f) &&
                                 (myObj.currentUserHandle == 0u || myObj.currentUserHandle == botHandle);
         const bool v8KeepHacking = isV8Plus && st.isInteractingObj && !immediateThreat && (curHp <= 0.0f || curHp >= 45.0f);
@@ -9616,15 +10213,25 @@ void TickMainThread(uintptr_t aiBase,
             }
 
             // --- Tactical FSM State Transitions (Patrol / EngageOpen / MoveToCover / InCoverHidden / CoverBlindFire / CoverAdsFire) ---
+            if (isV11Plus && v11Cmd.emergencyBreakCover && st.inNativeCover) {
+                ReleaseTriggerForState(st, aiBase, ent);
+                leaveNativeCoverIfActive("v11_cqb_flank");
+                st.hasCover = false;
+                st.coverId = 0xFFFFFFFFu;
+                st.tacState = TacticalState::EngageOpen;
+                st.lastCoverSearchMs = nowMs + 900ull;
+            }
             const bool keepCoverInPatrol =
                 !inCombatAwareness &&
-                st.hasCover &&
-                hasTargetPos &&
-                dist3d <= 32.0f &&
-                (st.tacState == TacticalState::MoveToCover ||
-                 st.tacState == TacticalState::InCoverHidden ||
-                 st.tacState == TacticalState::CoverAdsFire ||
-                 st.tacState == TacticalState::CoverBlindFire);
+                (
+                    (isV11Plus && v11Cmd.wantHoldCover && st.hasCover &&
+                     (st.tacState == TacticalState::MoveToCover || st.tacState == TacticalState::InCoverHidden)) ||
+                    (st.hasCover && hasTargetPos && dist3d <= 32.0f &&
+                     (st.tacState == TacticalState::MoveToCover ||
+                      st.tacState == TacticalState::InCoverHidden ||
+                      st.tacState == TacticalState::CoverAdsFire ||
+                      st.tacState == TacticalState::CoverBlindFire))
+                );
 
             if (!inCombatAwareness && !keepCoverInPatrol) {
                 if (st.tacState != TacticalState::Patrol) {
@@ -9640,24 +10247,102 @@ void TickMainThread(uintptr_t aiBase,
                     st.lastCoverSearchMs = 0ull;
                 }
                 // Proactive cover bounding while advancing down open routes (skip for designated hacker rushing final 14m to terminal)
-                const bool skipBoundForTerminalRush = isV5Plus
-                    ? (isDesignatedHacker && myObj.valid && !myObj.usableLocked && !recentlyDamaged &&
-                       (distToObj2d <= 20.0f) && (!hasTargetPos || dist3d > 13.0f || distToObj2d <= 8.0f))
-                    : (isV3Plus
+                const bool skipBoundForTerminalRush = isV11Plus
+                    ? (isDesignatedHacker && myObj.valid && !myObj.usableLocked && !immediateThreat && !recentlyDamaged &&
+                       (distToObj2d <= 28.0f) && (!canPerceiveNow || dist3d > 14.0f || distToObj2d <= 9.0f))
+                    : (isV5Plus
                         ? (isDesignatedHacker && myObj.valid && !myObj.usableLocked && !recentlyDamaged &&
-                           (distToObj2d <= 18.0f) && (!hasTargetPos || dist3d > 14.0f || distToObj2d <= 7.0f))
-                        : (isDesignatedHacker && myObj.valid && !myObj.usableLocked &&
-                           (distToObj2d <= (isV2Plus ? 18.0f : 14.0f)) &&
-                           (!hasTargetPos || dist3d > (isV2Plus ? 9.5f : 12.0f))));
-                const ULONGLONG patrolCovCdMs = (isV10Plus && inCounterPush) ? 220ull : (isV1Plus ? 600ull : 2200ull);
+                           (distToObj2d <= 20.0f) && (!hasTargetPos || dist3d > 13.0f || distToObj2d <= 8.0f))
+                        : (isV3Plus
+                            ? (isDesignatedHacker && myObj.valid && !myObj.usableLocked && !recentlyDamaged &&
+                               (distToObj2d <= 18.0f) && (!hasTargetPos || dist3d > 14.0f || distToObj2d <= 7.0f))
+                            : (isDesignatedHacker && myObj.valid && !myObj.usableLocked &&
+                               (distToObj2d <= (isV2Plus ? 18.0f : 14.0f)) &&
+                               (!hasTargetPos || dist3d > (isV2Plus ? 9.5f : 12.0f)))));
+                const ULONGLONG patrolCovCdMs = isV11Plus ? 750ull : ((isV10Plus && inCounterPush) ? 220ull : (isV1Plus ? 600ull : 2200ull));
                 const float patrolCovMinDist = isV1Plus ? 4.0f : 9.0f;
                 const float patrolCovMaxDist = (isV2Plus && bot.classId == 1u) ? 52.0f : (isV1Plus ? 36.0f : 30.0f);
+                const bool wantV11OverwatchCover =
+                    isV11Plus && v11Cmd.wantHoldCover &&
+                    cfg.botUseCover && cfg.botAllowMove && !g_coverDisabledByErr &&
+                    (nowMs >= st.lastCoverSearchMs && (nowMs - st.lastCoverSearchMs) >= patrolCovCdMs);
+                const bool v11AllowPatrolBound = !isV11Plus || canPerceiveNow || recentlyDamaged || (hasTargetPos && dist3d <= 24.0f);
                 const bool wantPatrolCoverBound =
+                    v11AllowPatrolBound &&
                     !skipBoundForTerminalRush &&
                     cfg.botUseCover && cfg.botAllowMove && !g_coverDisabledByErr &&
                     hasTargetPos && dist3d >= patrolCovMinDist && dist3d <= patrolCovMaxDist &&
                     (nowMs >= st.lastCoverSearchMs && (nowMs - st.lastCoverSearchMs) >= patrolCovCdMs);
-                if (wantPatrolCoverBound) {
+                if (wantV11OverwatchCover) {
+                    st.lastCoverSearchMs = nowMs;
+                    uint32_t newCovId = 0xFFFFFFFFu;
+                    uint8_t newIsHigh = 0, newEdgeFlags = 0;
+                    int8_t newPrefSide = 1;
+                    bool newPreferCorner = false;
+                    float newStand[3]{}, newPeek[3]{}, newOutN[3]{ 1.0f, 0.0f, 0.0f };
+                    const float* avoidPlayerPos = (hasLocalPlayerPos && localTeam == bot.team) ? localPlayerPos : nullptr;
+                    const float (*v3Enemies)[3] = (bot.team == 1u || bot.team == 2u) ? teamEnemyPos[bot.team] : nullptr;
+                    const size_t v3EnemyCnt = (bot.team == 1u || bot.team == 2u) ? teamEnemyCount[bot.team] : 0u;
+                    const float threatRefPos[3]{
+                        v11Cmd.coverThreatAnchor[0],
+                        v11Cmd.coverThreatAnchor[1],
+                        v11Cmd.coverThreatAnchor[2]
+                    };
+                    const float threatRefEye[3]{
+                        threatRefPos[0],
+                        threatRefPos[1],
+                        threatRefPos[2] + 1.45f
+                    };
+                    bool pickedOverwatchCover = false;
+                    if (SelectBestTacticalCover(i, aiBase, isDx11, exeBase, botGao, 0u,
+                                                botPos, threatRefPos, threatRefEye,
+                                                bot.team, &myObj,
+                                                0xFFFFFFFFu, g_states, kMaxBotSlots,
+                                                false, nullptr, 0u, 0u,
+                                                newCovId, newIsHigh, newEdgeFlags, newPrefSide, newPreferCorner,
+                                                newStand, newPeek, newOutN, avoidPlayerPos,
+                                                botPolicy, bot.classId, isDesignatedHacker, true,
+                                                v3Enemies, v3EnemyCnt, nowMs, allyHackingNow, isBackupHacker) &&
+                        !IsGoalBlacklisted(st, newStand, nowMs)) {
+                        const float mdx = newStand[0] - botPos[0];
+                        const float mdy = newStand[1] - botPos[1];
+                        const float moveDist = std::sqrt(mdx * mdx + mdy * mdy);
+                        if (moveDist <= 12.5f && !IsPosInEnemyBaseZone(bot.team, newStand, &myObj)) {
+                            st.coverId = newCovId;
+                            st.coverIsHigh = newIsHigh;
+                            st.coverEdgeFlags = newEdgeFlags;
+                            st.coverSlideSign = newPrefSide;
+                            st.coverPeekPreferCorner = newPreferCorner;
+                            st.coverStandPos[0] = newStand[0];
+                            st.coverStandPos[1] = newStand[1];
+                            st.coverStandPos[2] = newStand[2];
+                            st.coverPeekPos[0] = newPeek[0];
+                            st.coverPeekPos[1] = newPeek[1];
+                            st.coverPeekPos[2] = newPeek[2];
+                            st.coverOutNormal[0] = newOutN[0];
+                            st.coverOutNormal[1] = newOutN[1];
+                            st.coverOutNormal[2] = 0.0f;
+                            st.coverNormal[0] = -newOutN[0];
+                            st.coverNormal[1] = -newOutN[1];
+                            st.hasCover = true;
+                            st.coverPeeksDone = 0;
+                            st.coverActivePeekMode = 0u;
+                            st.hasCoverApproachPos = false;
+                            st.coverApproachStuckSec = 0.0f;
+                            st.coverSwapFallbackRush = false;
+                            st.coverPreferLongTransfer = false;
+                            st.tacState = TacticalState::MoveToCover;
+                            st.tacTimerSec = 7.5f;
+                            st.hasPatrolGoal = false;
+                            st.hasNavGoal = false;
+                            pickedOverwatchCover = true;
+                        }
+                    }
+                    if (!pickedOverwatchCover) {
+                        st.v11CoverMiss = true;
+                        st.v11LastCoverMissMs = nowMs;
+                    }
+                } else if (wantPatrolCoverBound) {
                     st.lastCoverSearchMs = nowMs;
                     uint32_t newCovId = 0xFFFFFFFFu;
                     uint8_t newIsHigh = 0, newEdgeFlags = 0;
@@ -9736,9 +10421,13 @@ void TickMainThread(uintptr_t aiBase,
                     }
                 }
             } else {
-            if (st.tacState == TacticalState::Patrol && st.detourTimerSec <= 0.0f) {
+            if (st.tacState == TacticalState::Patrol &&
+                (st.detourTimerSec <= 0.0f || (canPerceiveNow && (dist3d <= 22.0f || targetIsDbno)))) {
                 st.tacState = TacticalState::EngageOpen;
                 st.hasPatrolGoal = false;
+                if (canPerceiveNow && (dist3d <= 22.0f || targetIsDbno)) {
+                    st.detourTimerSec = 0.0f;
+                }
             }
 
             if (isV2Plus && justTookDamage && st.tacState == TacticalState::EngageOpen) {
@@ -9748,9 +10437,11 @@ void TickMainThread(uintptr_t aiBase,
             const bool hurtOrAlerted = (nowMs < st.alertUntilMs) && (curHp > 0.0f && curHp < 88.0f);
             const ULONGLONG openCovCdMs = isV1Plus ? 250ull : 900ull;
             const float openCovMinDist = isV1Plus ? 2.8f : 4.2f;
+            const bool skipCoverForDbnoFinish = targetIsDbno && curHp >= 45.0f && dist3d <= 14.0f;
             const bool wantSeekCover =
                 cfg.botUseCover && cfg.botAllowMove && !g_coverDisabledByErr &&
                 hasTargetPos && dist3d >= openCovMinDist &&
+                !skipCoverForDbnoFinish &&
                 st.tacState == TacticalState::EngageOpen &&
                 st.detourTimerSec <= 0.0f &&
                 (nowMs >= st.lastCoverSearchMs && (nowMs - st.lastCoverSearchMs) >= openCovCdMs) &&
@@ -9778,7 +10469,19 @@ void TickMainThread(uintptr_t aiBase,
                                             botPolicy, bot.classId, isDesignatedHacker, openShelterFallback,
                                             v3Enemies, v3EnemyCnt, nowMs, allyHackingNow, isBackupHacker) &&
                     !IsGoalBlacklisted(st, newStand, nowMs)) {
-                    st.coverId = newCovId;
+                    const float mdx = newStand[0] - botPos[0];
+                    const float mdy = newStand[1] - botPos[1];
+                    const float covMoveDist = std::sqrt(mdx * mdx + mdy * mdy);
+                    float toCovDotEnemy = 1.0f;
+                    if (covMoveDist > 0.1f && dist2d > 0.1f) {
+                        toCovDotEnemy = (mdx / covMoveDist) * (dx / dist2d) + (mdy / covMoveDist) * (dy / dist2d);
+                    }
+                    const bool cqbBadExpose =
+                        canPerceiveNow && (st.combatState != CombatState::Reloading) && (dist3d <= 9.5f) &&
+                        ((covMoveDist > 5.0f) ||
+                         (covMoveDist > 3.5f && toCovDotEnemy < -0.35f && curHp >= 45.0f));
+                    if (!cqbBadExpose) {
+                        st.coverId = newCovId;
                     st.coverIsHigh = newIsHigh;
                     st.coverEdgeFlags = newEdgeFlags;
                     st.coverSlideSign = newPrefSide;
@@ -9814,6 +10517,7 @@ void TickMainThread(uintptr_t aiBase,
                             st.coverOutNormal[0], st.coverOutNormal[1],
                             st.coverStandPos[0], st.coverStandPos[1], st.coverStandPos[2], dist3d);
                         Core::Logger::Flush();
+                    }
                     }
                 }
             }
@@ -9928,8 +10632,8 @@ void TickMainThread(uintptr_t aiBase,
                 const float perpGap = offX * outNx + offY * outNy;
                 const float tanDist = std::fabs(offX * tanX + offY * tanY);
                 const bool arrived =
-                    (std::fabs(perpGap) <= 0.07f && tanDist <= 0.22f) ||
-                    (std::fabs(perpGap) <= 0.11f && coverDist <= 0.28f && st.coverApproachStuckSec >= 0.45f);
+                    (std::fabs(perpGap) <= 0.11f && tanDist <= 0.26f) ||
+                    (std::fabs(perpGap) <= 0.15f && coverDist <= 0.32f && st.coverApproachStuckSec >= 0.35f);
 
                 bool coverOccupiedByPlayer = false;
                 if (hasLocalPlayerPos && localTeam == bot.team && st.hasCover) {
@@ -10023,7 +10727,9 @@ void TickMainThread(uintptr_t aiBase,
                     st.adsPostureActive = false;
                     st.crouchPostureActive = false;
                     st.tacState = TacticalState::InCoverHidden;
-                    st.tacTimerSec = 0.65f + 0.50f * NextRand01(st.prngState);
+                    st.tacTimerSec = (curHp >= 65.0f && inCombatAwareness)
+                        ? (0.42f + 0.32f * NextRand01(st.prngState))
+                        : (0.65f + 0.50f * NextRand01(st.prngState));
                     if (st.coverDiagLogsLeft > 0u) {
                         --st.coverDiagLogsLeft;
                         Core::Logger::Log(
@@ -10057,9 +10763,14 @@ void TickMainThread(uintptr_t aiBase,
                     curHp >= 65.0f && hasTargetPos && !targetInCoverNow && dist3d <= 28.0f) {
                     if (st.tacTimerSec > 0.38f) st.tacTimerSec = 0.38f;
                 }
-                const float maxCoverTotalSec = (endgameHold && distToObj2d <= 18.0f) ? 26.0f : 18.0f;
+                const float v11HoldLimit = (isV11Plus && !inCombatAwareness && v11Cmd.wantHoldCover)
+                    ? std::clamp(v11Cmd.holdDurationSec, 3.5f, 12.5f)
+                    : 0.0f;
+                const float maxCoverTotalSec = (v11HoldLimit > 0.0f)
+                    ? (v11HoldLimit + 2.0f)
+                    : ((endgameHold && distToObj2d <= 18.0f) ? 26.0f : 18.0f);
                 const bool coverTimedOut =
-                    (st.inCoverHiddenSec >= 5.5f && st.combatState != CombatState::Reloading) ||
+                    (st.inCoverHiddenSec >= (v11HoldLimit > 0.0f ? v11HoldLimit : 5.5f) && st.combatState != CombatState::Reloading) ||
                     (st.inCoverTotalSec >= maxCoverTotalSec);
                 const bool elevatedFromAction =
                     (myObj.valid && std::fabs(botPos[2] - myObj.pos[2]) > 2.2f) ||
@@ -10108,7 +10819,8 @@ void TickMainThread(uintptr_t aiBase,
                     }
                     if (!v7CompromisedBound && st.tacTimerSec <= 0.0f && st.combatState != CombatState::Reloading) {
                     if (isV2Plus && isDesignatedHacker && myObj.valid && myObj.usableEnt != 0u && !myObj.usableLocked &&
-                        curHp >= 55.0f && !immediateThreat && !recentlyDamaged && distToObj2d > 1.85f && distToObj2d <= 22.0f) {
+                        curHp >= 55.0f && !immediateThreat && !recentlyDamaged && distToObj2d > 1.85f &&
+                        distToObj2d <= (isV11Plus ? 28.0f : 22.0f)) {
                         leaveNativeCoverIfActive("push_terminal");
                         st.hasCover = false;
                         st.coverId = 0xFFFFFFFFu;
@@ -10132,7 +10844,18 @@ void TickMainThread(uintptr_t aiBase,
                         st.hasPatrolGoal = false;
                         st.lastCoverSearchMs = nowMs;
                     } else if (!inCombatAwareness) {
-                        if (isV5Plus && myObj.valid && myObj.usableLocked && distToObj2d <= 18.0f &&
+                        if (isV11Plus && v11Cmd.wantHoldCover && st.inCoverHiddenSec < v11HoldLimit) {
+                            st.tacTimerSec = 0.40f;
+                        } else if (isV11Plus) {
+                            if (!(hasTargetPos && dist3d >= 9.0f && tryCoverToCoverBound())) {
+                                leaveNativeCoverIfActive("v11_overwatch_done");
+                                st.hasCover = false;
+                                st.coverId = 0xFFFFFFFFu;
+                                st.tacState = TacticalState::Patrol;
+                                st.hasPatrolGoal = false;
+                                st.lastCoverSearchMs = nowMs;
+                            }
+                        } else if (isV5Plus && myObj.valid && myObj.usableLocked && distToObj2d <= 18.0f &&
                             !isDesignatedHacker && st.inCoverHiddenSec < 2.4f) {
                             st.tacTimerSec = 0.45f;
                         } else if (!(dist3d >= 9.0f && tryCoverToCoverBound())) {
@@ -10273,9 +10996,9 @@ void TickMainThread(uintptr_t aiBase,
                     st.tacTimerSec = 1.65f;
                     v7TuckedFromDmgThisTick = true;
                 } else if (isV7Plus &&
-                           ((justTookDamage && curHp > 0.0f && curHp < ((endgameHold && distToObj2d <= 18.0f) ? 56.0f : 52.0f)) ||
-                            (st.recentDmgAccum >= 26.0f && curHp > 0.0f && curHp < 72.0f)) &&
-                           targetHp > 35.0f) {
+                           ((justTookDamage && curHp > 0.0f && curHp < 72.0f) ||
+                            (st.recentDmgAccum >= 22.0f && curHp > 0.0f && curHp < 82.0f)) &&
+                           targetHp > 30.0f) {
                     ReleaseTriggerForState(st, aiBase, ent);
                     const CoverPeekOptions peekOptsV7 =
                         EvaluateCoverPeekOptions(isDx11, exeBase, botGao, botPos, st.coverOutNormal, st.coverIsHigh != 0u);
@@ -10393,7 +11116,7 @@ void TickMainThread(uintptr_t aiBase,
             const float supPos[3]{
                 st.lastKnownTargetPos[0],
                 st.lastKnownTargetPos[1],
-                st.lastKnownTargetPos[2] + 1.42f
+                st.lastKnownTargetPos[2] + (targetIsDbno ? 0.36f : 1.42f)
             };
             const float sdx = supPos[0] - botEyePos[0];
             const float sdy = supPos[1] - botEyePos[1];
@@ -10452,16 +11175,18 @@ void TickMainThread(uintptr_t aiBase,
             ? (std::min)(baseFlushSec, 0.95f)
             : ((isV8Plus && enemyOwnsObj && !isDesignatedHacker && v8TargetNearObj && dist3d >= 8.0f && dist3d <= 32.0f)
                 ? (std::min)(baseFlushSec, 1.15f)
-                : ((isV6Plus && targetInCoverNow && dist3d >= 8.0f && dist3d <= 28.0f)
-                    ? (std::min)(baseFlushSec, 1.45f)
+                : ((isV6Plus && (targetInCoverNow || targetElevated) && dist3d >= 7.5f && dist3d <= 32.0f)
+                    ? (std::min)(baseFlushSec, 1.15f)
                     : baseFlushSec));
         const float effBotCdSec = (std::min)(cfg.botGrenadeCooldownSec, 7.5f);
         const bool triggerByVariantSpot =
             st.isGrenadeFirstVariant && (st.throwableAmmoLeft > 0u) &&
             hasTargetPos && canPerceiveNow &&
+            (st.inNativeCover || dist3d >= 16.5f) &&
             (dist3d >= 11.0f && dist3d <= 34.0f) && !targetInEnemyBase;
         const bool triggerBySightLost = st.lostSightThrowPending && (nowMs >= st.lostSightThrowAtMs) && !canPerceiveNow;
-        const bool triggerByCoverFlush = hasTargetPos && (!canPerceiveNow || targetInCoverNow) && st.hasLastKnownTarget &&
+        const bool triggerByCoverFlush = hasTargetPos && (!canPerceiveNow || targetInCoverNow || targetElevated) && st.hasLastKnownTarget &&
+                                         (st.inNativeCover || !canPerceiveNow || dist3d >= 14.0f) &&
                                          (st.targetCampSec >= effFlushSec);
         const ULONGLONG reqArmedMs = triggerByVariantSpot ? 1600ull : 2500ull;
         const bool teamGrenadeCdOk = triggerByVariantSpot ? true : (nowMs >= g_teamGrenadeCooldownUntilMs[bot.team]);
@@ -10469,6 +11194,7 @@ void TickMainThread(uintptr_t aiBase,
             st.throwableAmmoLeft > 0u &&
             !st.loggedGrenadeEmpty &&
             !isDesignatedHacker &&
+            !justTookDamage && !recentlyDamaged &&
             !grenadeInFlight && !swapInFlight && !crossingInFlight && !wantInteractNow && !useObjExitInFlight && !waitingForBusyLadder &&
             !botInEnemyBase &&
             (st.combatState != CombatState::Reloading) &&
@@ -10517,6 +11243,7 @@ void TickMainThread(uintptr_t aiBase,
                         st.hasCover = false;
                         st.coverId = 0xFFFFFFFFu;
                         st.tacState = TacticalState::EngageOpen;
+                        st.lastCoverSearchMs = 0ull;
                     }
                     st.grenadeCooldownUntilMs = nowMs + static_cast<ULONGLONG>(effBotCdSec * 1000.0f);
                     uint16_t gH = 0u;
@@ -10536,7 +11263,8 @@ void TickMainThread(uintptr_t aiBase,
                         justStartedGrenade = true;
                         const float g2d = std::sqrt(tdx * tdx + tdy * tdy);
                         if (g2d > 0.1f) {
-                            const float arcZ = 0.22f + std::clamp((g2d - 10.0f) * 0.015f, 0.0f, 0.28f);
+                            const float arcZ = 0.22f + std::clamp((g2d - 10.0f) * 0.015f, 0.0f, 0.24f) +
+                                               std::clamp((tdz - 0.8f) * 0.065f, 0.0f, 0.26f);
                             const float normLen = std::sqrt(1.0f + arcZ * arcZ);
                             grenadeAimDir[0] = (tdx / g2d) / normLen;
                             grenadeAimDir[1] = (tdy / g2d) / normLen;
@@ -10569,8 +11297,23 @@ void TickMainThread(uintptr_t aiBase,
         }
 
         const bool canEngageOrSuppressNow = canPerceiveNow || canSuppressCoverNow;
+        float covDistNow = 999.0f;
+        if (st.tacState == TacticalState::MoveToCover && st.hasCover) {
+            const float cdx = st.coverStandPos[0] - botPos[0];
+            const float cdy = st.coverStandPos[1] - botPos[1];
+            covDistNow = std::sqrt(cdx * cdx + cdy * cdy);
+        }
+        const bool cqbBreakCoverFire = (st.tacState == TacticalState::MoveToCover) && canPerceiveNow &&
+                                       (((st.tacTimerSec < 8.5f) && dist3d <= 9.5f && covDistNow > 3.5f) ||
+                                        (targetIsDbno && dist3d <= 10.0f && covDistNow > 2.5f));
         bool allowFireThisTick = !crossingInFlight && !wantInteractNow && !grenadeInFlight && !justStartedGrenade && !swapInFlight &&
-                                 canEngageOrSuppressNow && (st.tacState != TacticalState::InCoverHidden);
+                                 canEngageOrSuppressNow &&
+                                 ((st.tacState != TacticalState::InCoverHidden) || cqbBreakCoverFire);
+        if (cqbBreakCoverFire) {
+            st.tacState = TacticalState::EngageOpen;
+            st.hasCover = false;
+            st.coverId = 0xFFFFFFFFu;
+        }
 
         const bool needGrenadeEvade =
             (nearestHazardIdx >= 0) && (nearestHazardDistSq < (5.5f * 5.5f)) &&
@@ -10635,6 +11378,68 @@ void TickMainThread(uintptr_t aiBase,
         } else if (cfg.botAllowMove && sinceArmedMs >= 900ull) {
             if (st.tacState == TacticalState::Patrol) {
                 if (cfg.botAllowPatrol) {
+                    if (isV11Plus) {
+                        const bool v11SafeTerminalRush =
+                            myObj.valid && myObj.usableEnt != 0u && !myObj.usableLocked &&
+                            !allyHackingNow && (myObj.currentUserHandle == 0u) && !immediateThreat &&
+                            distToObj2d <= 12.0f && (isDesignatedHacker || distToObj2d <= 9.0f);
+                        if (!v11Cmd.hasMoveGoal && !v11SafeTerminalRush) {
+                            st.hasPatrolGoal = false;
+                            wantGait = MoveGait::Idle;
+                            speed01 = 0.0f;
+                        } else {
+                            float v11Goal[3]{
+                                v11SafeTerminalRush ? myObj.pos[0] : v11Cmd.moveGoal[0],
+                                v11SafeTerminalRush ? myObj.pos[1] : v11Cmd.moveGoal[1],
+                                v11SafeTerminalRush ? myObj.pos[2] : v11Cmd.moveGoal[2]
+                            };
+                            if (!v11SafeTerminalRush &&
+                                (IsPosInEnemyBaseZone(bot.team, v11Goal, &myObj) || IsGoalBlacklisted(st, v11Goal, nowMs))) {
+                                GetMidfieldAnchor(bot.team, myObj, botPos, v11Goal);
+                            }
+                            if (!v11SafeTerminalRush &&
+                                (st.navFailCount >= 2u || st.consecStuckCount >= 2u || st.detourTimerSec > 0.0f)) {
+                                if (st.navFailCount >= 2u || IsGoalBlacklisted(st, v11Goal, nowMs) || std::fabs(v11Goal[2] - botPos[2]) > 1.5f) {
+                                    GetMidfieldAnchor(bot.team, myObj, botPos, v11Goal);
+                                }
+                                if (st.navFailCount >= 2u) st.navFailCount = 0u;
+                                if (st.consecStuckCount >= 2u) st.consecStuckCount = 0u;
+                            }
+                            st.patrolGoalPos[0] = v11Goal[0];
+                            st.patrolGoalPos[1] = v11Goal[1];
+                            st.patrolGoalPos[2] = v11Goal[2];
+                            st.hasPatrolGoal = true;
+
+                            const float pgdx = st.patrolGoalPos[0] - botPos[0];
+                            const float pgdy = st.patrolGoalPos[1] - botPos[1];
+                            const float patrolGoalDist = std::sqrt(pgdx * pgdx + pgdy * pgdy);
+                            const bool isTerminalHackHold =
+                                (v11SafeTerminalRush || v11Cmd.role == Ai::SquadRole::ObjectiveBreacher) &&
+                                myObj.valid && !myObj.usableLocked &&
+                                (patrolGoalDist <= 0.75f);
+
+                            if (isTerminalHackHold) {
+                                wantGait = MoveGait::Idle;
+                                speed01 = 0.0f;
+                            } else {
+                                ComputeSteeredMoveDir(i, st, aiBase, isDx11, exeBase, botGao,
+                                                      botPos, st.patrolGoalPos, cfg.botUseNavMesh, nowMs, dt, moveDir, &obstacleNear);
+                                const bool wantRushNow = v11SafeTerminalRush ? (patrolGoalDist > 3.5f) : v11Cmd.wantSprint;
+                                const bool clearOrLongNav = (!obstacleNear || (st.navWaypointCount > 0u && patrolGoalDist > 7.0f));
+                                if (cfg.botAllowSprint && wantRushNow && clearOrLongNav &&
+                                    !(canPerceiveNow && dist3d <= 25.0f) &&
+                                    patrolGoalDist > 4.5f && st.combatState != CombatState::Reloading) {
+                                    wantGait = MoveGait::Sprint;
+                                    speed01 = 1.0f;
+                                } else {
+                                    wantGait = MoveGait::Walk;
+                                    speed01 = ((v11SafeTerminalRush || v11Cmd.role == Ai::SquadRole::ObjectiveBreacher) && patrolGoalDist < 3.0f)
+                                        ? std::clamp(patrolGoalDist * 0.55f, 0.45f, 0.80f)
+                                        : 0.78f;
+                                }
+                            }
+                        }
+                    } else {
                     bool splitTeamObj = false;
                     if (teamObj[1].valid && teamObj[2].valid) {
                         const float sdox = teamObj[1].pos[0] - teamObj[2].pos[0];
@@ -10809,7 +11614,9 @@ void TickMainThread(uintptr_t aiBase,
                         } else {
                             ComputeSteeredMoveDir(i, st, aiBase, isDx11, exeBase, botGao,
                                                   botPos, st.patrolGoalPos, cfg.botUseNavMesh, nowMs, dt, moveDir, &obstacleNear);
-                            if (cfg.botAllowSprint && !obstacleNear && patrolGoalDist > 4.5f && st.combatState != CombatState::Reloading) {
+                            if (cfg.botAllowSprint && !obstacleNear &&
+                                !(canPerceiveNow && dist3d <= 25.0f) &&
+                                patrolGoalDist > 4.5f && st.combatState != CombatState::Reloading) {
                                 wantGait = MoveGait::Sprint;
                                 speed01 = 1.0f;
                             } else {
@@ -11006,13 +11813,16 @@ void TickMainThread(uintptr_t aiBase,
 
                         ComputeSteeredMoveDir(i, st, aiBase, isDx11, exeBase, botGao,
                                               botPos, st.patrolGoalPos, cfg.botUseNavMesh, nowMs, dt, moveDir, &obstacleNear);
-                        if (cfg.botAllowSprint && !obstacleNear && st.navWaypointCount > 0u && patrolGoalDist > 4.5f && st.combatState != CombatState::Reloading) {
+                        if (cfg.botAllowSprint && !obstacleNear &&
+                            !(canPerceiveNow && dist3d <= 25.0f) &&
+                            st.navWaypointCount > 0u && patrolGoalDist > 4.5f && st.combatState != CombatState::Reloading) {
                             wantGait = MoveGait::Sprint;
                             speed01 = 1.0f;
                         } else {
                             wantGait = MoveGait::Walk;
                             speed01 = 0.78f;
                         }
+                    }
                     }
                 }
             } else if (st.tacState == TacticalState::MoveToCover) {
@@ -11038,7 +11848,13 @@ void TickMainThread(uintptr_t aiBase,
                 } else {
                     ComputeSteeredMoveDir(i, st, aiBase, isDx11, exeBase, botGao,
                                           botPos, st.coverStandPos, cfg.botUseNavMesh, nowMs, dt, moveDir, &obstacleNear);
-                    if (cfg.botAllowSprint && !obstacleNear && st.combatState != CombatState::Reloading &&
+                    const bool emergencyCoverDive =
+                        (justTookDamage || curHp < 65.0f) && (dist3d > 9.5f) &&
+                        (coverDist > 1.3f && coverDist <= 5.5f) && !obstacleNear;
+                    const bool underThreatMovingToCover =
+                        !emergencyCoverDive && canPerceiveNow && (dist3d <= 30.0f);
+                    if (!underThreatMovingToCover && cfg.botAllowSprint && !obstacleNear &&
+                        st.combatState != CombatState::Reloading &&
                         coverDist > (isV4Plus ? 1.6f : 2.2f)) {
                         wantGait = MoveGait::Sprint;
                         speed01 = 1.0f;
@@ -11064,6 +11880,36 @@ void TickMainThread(uintptr_t aiBase,
                     }
                     const float fx = dx / dist2d;
                     const float fy = dy / dist2d;
+                    if (isV11Plus && (bot.team == 1u || bot.team == 2u) && teamEnemyCount[bot.team] >= 2u) {
+                        uint32_t near28 = 0u;
+                        float secDistSq = 1e9f;
+                        float secVec[2]{};
+                        for (size_t e = 0u; e < teamEnemyCount[bot.team]; ++e) {
+                            const float edx = teamEnemyPos[bot.team][e][0] - botPos[0];
+                            const float edy = teamEnemyPos[bot.team][e][1] - botPos[1];
+                            const float edz = std::fabs(teamEnemyPos[bot.team][e][2] - botPos[2]);
+                            if (edz > 5.5f) continue;
+                            const float ed2 = edx * edx + edy * edy;
+                            if (ed2 <= (28.0f * 28.0f)) ++near28;
+                            const float tdx = teamEnemyPos[bot.team][e][0] - targetBasePos[0];
+                            const float tdy = teamEnemyPos[bot.team][e][1] - targetBasePos[1];
+                            if ((tdx * tdx + tdy * tdy) <= (2.5f * 2.5f)) continue;
+                            if (ed2 < secDistSq && ed2 > 0.25f) {
+                                secDistSq = ed2;
+                                secVec[0] = edx;
+                                secVec[1] = edy;
+                            }
+                        }
+                        if (near28 >= 2u && nowMs > st.lastCoverSearchMs + 400ull) {
+                            st.lastCoverSearchMs = 0ull; // accelerate cover snap when facing multiple threats
+                        }
+                        if (secDistSq < (32.0f * 32.0f)) {
+                            const float baseRx = -fy;
+                            const float baseRy = fx;
+                            const float dotSec = baseRx * secVec[0] + baseRy * secVec[1];
+                            st.strafeDir = (dotSec > 0.0f) ? -1 : 1; // slice the pie away from secondary enemy
+                        }
+                    }
                     const float rx = -fy * static_cast<float>(st.strafeDir);
                     const float ry =  fx * static_cast<float>(st.strafeDir);
                     const float cqbHoldDist = (std::max)(classPrefMinDist * 0.65f, 7.0f);
@@ -11168,6 +12014,17 @@ void TickMainThread(uintptr_t aiBase,
                             wantGait = MoveGait::Idle;
                             speed01 = 0.0f;
                         }
+                    } else if (isV1Plus && canPerceiveNow && targetIsDbno && dist3d < 6.0f) {
+                        // Hold steady to finish a DBNO target unless literally colliding (< 1.25m)
+                        if (dist3d >= 1.25f) {
+                            wantGait = MoveGait::Idle;
+                            speed01 = 0.0f;
+                        } else {
+                            moveDir[0] = -fx;
+                            moveDir[1] = -fy;
+                            wantGait = MoveGait::Walk;
+                            speed01 = 0.45f;
+                        }
                     } else if (isV1Plus && canPerceiveNow && dist3d < 6.0f) {
                         // V1 CQB anti-circling: clean backpedal instead of circling around target
                         float bx = -fx;
@@ -11197,9 +12054,16 @@ void TickMainThread(uintptr_t aiBase,
                         }
                     } else if (isV1Plus && canPerceiveNow &&
                                (st.combatState == CombatState::BurstFire || st.combatState == CombatState::Acquiring)) {
-                        // V1 open-ground discipline: stop & crouch during firing burst instead of circle-strafing
-                        wantGait = MoveGait::Idle;
-                        speed01 = 0.0f;
+                        // V1 open-ground discipline: stop & crouch while healthy, evade laterally & grab cover when hit
+                        if (!justTookDamage && !recentlyDamaged && curHp >= 72.0f) {
+                            wantGait = MoveGait::Idle;
+                            speed01 = 0.0f;
+                        } else {
+                            finalizeCombatStrafe(rx, ry, 0.80f);
+                            if (nowMs > st.lastCoverSearchMs + 150ull) {
+                                st.lastCoverSearchMs = 0ull;
+                            }
+                        }
                     } else if (!isV1Plus && canPerceiveNow && dist3d < 2.8f) {
                         // Point-blank CQB anti-circling: backpedal + lateral offset (never walk forward into chest-to-chest spin)
                         float bx = -fx * 0.85f + rx * 0.52f;
@@ -11244,9 +12108,9 @@ void TickMainThread(uintptr_t aiBase,
                     } else {
                         const bool shouldSprintCloseIn =
                             cfg.botAllowSprint &&
+                            !canPerceiveNow &&
                             st.combatState != CombatState::BurstFire &&
-                            st.combatState != CombatState::Reloading &&
-                            (!canPerceiveNow || dist3d > (classPrefMinDist + 6.0f));
+                            st.combatState != CombatState::Reloading;
                         if (shouldSprintCloseIn) {
                             ComputeSteeredMoveDir(i, st, aiBase, isDx11, exeBase, botGao,
                                                   botPos, targetBasePos, cfg.botUseNavMesh, nowMs, dt, moveDir, &obstacleNear);
@@ -11543,7 +12407,7 @@ void TickMainThread(uintptr_t aiBase,
         if (crossingInFlight) {
             // Crossing/Vault/Landing actions own body yaw and posture while traversing.
         } else if (grenadeInFlight || justStartedGrenade) {
-            SehSetAimPos(ent, aiBase, grenadeAimDir[0], grenadeAimDir[1], grenadeAimDir[2], 12.0f);
+            SehSetAimPos(ent, aiBase, grenadeAimDir[0], grenadeAimDir[1], grenadeAimDir[2], 0.0f);
         } else if (st.inNativeCover && st.tacState == TacticalState::InCoverHidden) {
             SehAlignToCoverNormal(aiBase, ent, nullptr);
         } else {
@@ -11561,10 +12425,6 @@ void TickMainThread(uintptr_t aiBase,
                     aimTargetDir[1] = botFacing[1];
                     aimTargetDir[2] = botFacing[2];
                 }
-            } else if ((wantFreeRush || wantCoverSwap || (!allowFireThisTick && st.tacState == TacticalState::Patrol)) && speed01 > 0.01f) {
-                aimTargetDir[0] = moveDir[0];
-                aimTargetDir[1] = moveDir[1];
-                aimTargetDir[2] = 0.0f;
             } else if (!canPerceiveNow && st.hasInvestigatePos &&
                        nowMs >= st.investigateReadyMs && nowMs < st.investigateUntilMs) {
                 const float idx = st.investigatePos[0] - botEyePos[0];
@@ -11580,6 +12440,15 @@ void TickMainThread(uintptr_t aiBase,
                     aimTargetDir[1] = botFacing[1];
                     aimTargetDir[2] = botFacing[2];
                 }
+            } else if (isV11Plus && !canPerceiveNow && !canSuppressCoverNow && !hasRecentTarget &&
+                       v11Cmd.hasLookDir && !v11Cmd.wantSprint && !wantFreeRush && !wantCoverSwap) {
+                aimTargetDir[0] = v11Cmd.lookDir[0];
+                aimTargetDir[1] = v11Cmd.lookDir[1];
+                aimTargetDir[2] = v11Cmd.lookDir[2];
+            } else if ((wantFreeRush || wantCoverSwap || (!allowFireThisTick && st.tacState == TacticalState::Patrol)) && speed01 > 0.01f) {
+                aimTargetDir[0] = moveDir[0];
+                aimTargetDir[1] = moveDir[1];
+                aimTargetDir[2] = 0.0f;
             } else if (hasTargetPos && (canPerceiveNow || canSuppressCoverNow || hasRecentTarget)) {
                 st.swayPhase += dt;
                 const float swayYawRad   = 0.010f * std::sin(st.swayPhase * 1.9f);
@@ -11621,9 +12490,11 @@ void TickMainThread(uintptr_t aiBase,
                 st.hasSmoothedAim = true;
             } else {
                 const bool turningOnRear = (!canPerceiveNow && st.hasInvestigatePos && nowMs >= st.investigateReadyMs) || st.acquiredFromRear;
-                const float effectiveTurnDeg = turningOnRear
-                    ? 165.0f
-                    : (std::min)(cfg.botAimTurnRateDegSec, 220.0f);
+                const float effectiveTurnDeg = (isV11Plus && v11Threat.cqbFlankEmergency)
+                    ? 185.0f
+                    : (turningOnRear
+                        ? 160.0f
+                        : (std::min)(cfg.botAimTurnRateDegSec, 210.0f));
                 const float maxStepRad = (effectiveTurnDeg * 0.0174532925f) * dt;
                 float nextDir[3]{};
                 SlewDirection(st.smoothAimDir, aimTargetDir, maxStepRad, nextDir);
@@ -11632,8 +12503,7 @@ void TickMainThread(uintptr_t aiBase,
                 st.smoothAimDir[2] = nextDir[2];
             }
 
-            SehSetAimPos(ent, aiBase, st.smoothAimDir[0], st.smoothAimDir[1], st.smoothAimDir[2],
-                         st.inNativeCover ? 10.0f : 6.0f);
+            SehSetAimPos(ent, aiBase, st.smoothAimDir[0], st.smoothAimDir[1], st.smoothAimDir[2], 0.0f);
         }
 
         // --- Posture Sync (Free-Stance Only when NOT in Native Action 0x87 Cover, Action 0x46 Terminal Hack, or Action 0x10/0x11 Crossing) ---
@@ -11762,6 +12632,84 @@ void TickMainThread(uintptr_t aiBase,
                 curHp,
                 botPos,
                 nowMs);
+
+            // 8-Dimension Behavioral Self-Audit (Dims 1-4)
+            uint32_t multiEnemyCnt = 0u;
+            uint32_t visibleLosCnt = 0u;
+            bool hasBetterTgtInFront = false;
+            for (size_t m = 0u; m < 6u; ++m) {
+                const uintptr_t cEnt = st.v1CandEnt[m];
+                if (!cEnt || !st.v1CandLos[m]) continue;
+                ++visibleLosCnt;
+                if (cEnt == targetEnt || !ValidatePlayerEntity(cEnt, aiBase) || !IsEntityAlive(cEnt)) continue;
+                float cPos[3]{};
+                if (!SehReadEntityPos(cEnt, aiBase, cPos)) continue;
+                const float cdx = cPos[0] - botPos[0];
+                const float cdy = cPos[1] - botPos[1];
+                const float cdz = cPos[2] - botPos[2];
+                const float cDist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+                float cDot = 1.0f;
+                if (hasFacing && cDist > 0.25f) {
+                    const float c2d = std::sqrt(cdx * cdx + cdy * cdy);
+                    const float f2l = std::sqrt(botFacing[0] * botFacing[0] + botFacing[1] * botFacing[1]);
+                    if (c2d > 0.1f && f2l > 1e-4f) {
+                        cDot = (botFacing[0] / f2l) * (cdx / c2d) + (botFacing[1] / f2l) * (cdy / c2d);
+                    }
+                }
+                if (cDot < primaryHalfCos) continue;
+                uint16_t cCov = 0u;
+                float cHp = 100.0f;
+                Core::SafeRead(cEnt + Game::PlayerOff::kCoverFlagsCurr, cCov);
+                Core::SafeRead(cEnt + Game::PlayerOff::kHealth2, cHp);
+                const bool cInCov = (cCov & 1u) != 0u;
+                if ((!st.cachedLosClear && cDist <= 28.0f) ||
+                    ((dist3d > 18.0f || targetInCoverNow) && !cInCov &&
+                     (cDist <= 14.0f || cDist + 8.0f < dist3d || (cHp > 0.0f && cHp < 45.0f && cDist <= 18.0f)))) {
+                    hasBetterTgtInFront = true;
+                }
+            }
+            if (bot.team == 1u || bot.team == 2u) {
+                for (size_t e = 0u; e < teamEnemyCount[bot.team]; ++e) {
+                    const float edx = teamEnemyPos[bot.team][e][0] - botPos[0];
+                    const float edy = teamEnemyPos[bot.team][e][1] - botPos[1];
+                    const float edz = std::fabs(teamEnemyPos[bot.team][e][2] - botPos[2]);
+                    if (edz <= 5.0f && (edx * edx + edy * edy) <= (22.0f * 22.0f)) {
+                        ++multiEnemyCnt;
+                    }
+                }
+            }
+            if (visibleLosCnt > multiEnemyCnt) multiEnemyCnt = visibleLosCnt;
+            const bool multiExposedOpen = (!st.inNativeCover && visibleLosCnt >= 2u);
+            const float* gPtr = st.hasPatrolGoal ? st.patrolGoalPos : st.navGoalPos;
+            const bool hasAnyGoal = st.hasPatrolGoal || st.hasNavGoal;
+            float distGoal2d = 0.0f;
+            if (hasAnyGoal) {
+                const float gdx = gPtr[0] - botPos[0];
+                const float gdy = gPtr[1] - botPos[1];
+                distGoal2d = std::sqrt(gdx * gdx + gdy * gdy);
+            }
+            AutoTest::ObserveBehaviorAuditTick(
+                i,
+                static_cast<uint8_t>(bot.team),
+                botPolicy,
+                true,
+                true,
+                inCombatAwareness,
+                st.inNativeCover,
+                flankedInCover,
+                st.isInteractingObj || useObjExitInFlight,
+                (st.combatState == CombatState::Reloading),
+                inCounterPush,
+                myObj.valid,
+                distToObj2d,
+                distGoal2d,
+                hasAnyGoal,
+                (wantGait == MoveGait::Sprint || wantCoverSwap),
+                multiEnemyCnt,
+                multiExposedOpen,
+                hasBetterTgtInFront,
+                dt,
+                nowMs);
         }
 
         if (st.moveStartMs != 0) {
@@ -11797,7 +12745,8 @@ void TickMainThread(uintptr_t aiBase,
             }
         }
         const float muzzleFwd = (hasTargetPos && dist3d < 3.5f)
-            ? (std::min)(0.50f, (std::max)(0.12f, dist3d * 0.20f))
+            ? ((dist3d < 2.2f) ? (std::min)(0.08f, dist3d * 0.10f)
+                               : (std::min)(0.50f, (std::max)(0.12f, dist3d * 0.20f)))
             : 0.50f;
         const float muzzlePos[3]{
             fireOrigin[0] + st.smoothAimDir[0] * muzzleFwd,
@@ -11808,7 +12757,86 @@ void TickMainThread(uintptr_t aiBase,
         // --- M2.2 & M3.1: Combat Acquiring / Burst Fire / Native Reload ---
         st.stateTimerSec -= dt;
 
+        if (HumanRecorder::IsActive()) {
+            auto& rb = recBots[i];
+            rb.valid = true;
+            rb.slot = static_cast<uint32_t>(i);
+            rb.team = bot.team;
+            rb.classId = bot.classId;
+            rb.policy = botPolicy;
+            rb.alive = true;
+            rb.hp = curHp;
+            rb.pos[0] = botPos[0]; rb.pos[1] = botPos[1]; rb.pos[2] = botPos[2];
+            if (hasFacing) {
+                rb.facing[0] = botFacing[0]; rb.facing[1] = botFacing[1]; rb.facing[2] = botFacing[2];
+            }
+            rb.inCover = st.inNativeCover;
+            rb.tacState = static_cast<uint8_t>(st.tacState);
+            rb.combatState = static_cast<uint8_t>(st.combatState);
+            rb.v11Task = static_cast<uint8_t>(v11Cmd.activeTask);
+            rb.v11Role = static_cast<uint8_t>(v11Cmd.role);
+            rb.targetIsHuman = (targetEnt != 0u && targetEnt == localPlayerEnt);
+            Core::SafeRead(wpn + Game::WeaponOff::kMagAmmo, rb.magAmmo);
+            Core::SafeRead(wpn + Game::WeaponOff::kReserveAmmo, rb.resAmmo);
+            Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, rb.activeSlot);
+            rb.shotsFired = st.shotsFired;
+            if (recHuman.valid && recHuman.alive) {
+                const float hdx = recHuman.pos[0] - botPos[0];
+                const float hdy = recHuman.pos[1] - botPos[1];
+                const float hdz = recHuman.pos[2] - botPos[2];
+                rb.distToHuman = std::sqrt(hdx * hdx + hdy * hdy + hdz * hdz);
+                rb.dzToHuman = hdz;
+                const float h2d = std::sqrt(hdx * hdx + hdy * hdy);
+                if (hasFacing && h2d > 0.05f) {
+                    const float f2 = std::sqrt(botFacing[0] * botFacing[0] + botFacing[1] * botFacing[1]);
+                    if (f2 > 1e-4f) {
+                        const float dot = std::clamp((botFacing[0] / f2) * (hdx / h2d) + (botFacing[1] / f2) * (hdy / h2d), -1.0f, 1.0f);
+                        rb.angleBotToHumanDeg = std::acos(dot) * 57.2957795f;
+                    }
+                }
+                if (targetEnt == localPlayerEnt) {
+                    rb.botLosToHuman = st.cachedLosClear;
+                    rb.canPerceiveHuman = canPerceiveNow;
+                    rb.heardClose = heardClose;
+                } else {
+                    for (size_t m = 0u; m < 6u; ++m) {
+                        if (st.v1CandEnt[m] == localPlayerEnt) {
+                            rb.botLosToHuman = st.v1CandLos[m];
+                            break;
+                        }
+                    }
+                    const float effClose = isV11Plus ? std::clamp(cfg.botCloseSenseMeters, 3.5f, 10.0f) : (std::min)(cfg.botCloseSenseMeters, 2.0f);
+                    rb.heardClose = (rb.distToHuman <= effClose);
+                    rb.canPerceiveHuman = rb.botLosToHuman && (rb.distToHuman <= effectiveEngageRange) &&
+                                          ((rb.angleBotToHumanDeg <= std::clamp(cfg.botVisionFovDeg, 70.0f, 125.0f) * 0.5f) || rb.heardClose);
+                }
+            }
+            if (dmgDeltaThisTick > 0.5f) {
+                HumanRecorder::OnBotDamaged(static_cast<uint32_t>(i), dmgDeltaThisTick, curHp, rb, recHuman, nowMs);
+            }
+        }
+
+        auto emitCombatAnomaly = [&](bool firedNow, uint8_t nfReason, uint16_t curMag, uint16_t curRes, uint32_t curSlotVal, bool dryEnd) {
+            if (AutoTest::IsEnabled()) {
+                AutoTest::ObserveCombatAnomalyTick(
+                    i, static_cast<uint8_t>(bot.team), botPolicy,
+                    true, sinceArmedMs >= 1800ull, canPerceiveNow, firedNow, nfReason,
+                    curMag, curRes, curSlotVal, dryEnd, dt, nowMs);
+            }
+        };
+
         if (!allowFireThisTick || !cfg.botAllowFire || sinceArmedMs < 1800ull || dist3d > effectiveEngageRange) {
+            uint16_t curMagSnap = 0u, curResSnap = 0u;
+            uint32_t curSlotSnap = 0u;
+            Core::SafeRead(wpn + Game::WeaponOff::kMagAmmo, curMagSnap);
+            Core::SafeRead(wpn + Game::WeaponOff::kReserveAmmo, curResSnap);
+            Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, curSlotSnap);
+            uint8_t blkReason = 0u;
+            if (st.combatState == CombatState::Reloading) blkReason = 1u;
+            else if (crossingInFlight || wantInteractNow || grenadeInFlight || justStartedGrenade || swapInFlight || useObjExitInFlight || waitingForBusyLadder) blkReason = 6u;
+            else if (st.tacState == TacticalState::InCoverHidden) blkReason = 5u;
+            else if (st.tacState == TacticalState::MoveToCover || st.tacState == TacticalState::Patrol) blkReason = 3u;
+            emitCombatAnomaly(false, blkReason, curMagSnap, curResSnap, curSlotSnap, false);
             if (st.triggerHeld) {
                 ReleaseTriggerForState(st, aiBase, ent);
             }
@@ -11819,6 +12847,10 @@ void TickMainThread(uintptr_t aiBase,
                 if (postMag == 0u) {
                     if (SehRefillWeaponMag(wpn, &postMag, &postRes)) {
                         ++st.reloadsDone;
+                        uint32_t relSlot = 0u;
+                        if (Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, relSlot)) {
+                            st.dryWeaponSlotMask &= static_cast<uint8_t>(~(1u << (relSlot & 1u)));
+                        }
                         Core::Logger::Log("BOT_AI", "Bot[%zu] reload complete #%u (cover/patrol fallback mag=%u res=%u).",
                                           i + 1, st.reloadsDone,
                                           static_cast<uint32_t>(postMag), static_cast<uint32_t>(postRes));
@@ -11826,6 +12858,10 @@ void TickMainThread(uintptr_t aiBase,
                     }
                 } else {
                     ++st.reloadsDone;
+                    uint32_t relSlot = 0u;
+                    if (Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, relSlot)) {
+                        st.dryWeaponSlotMask &= static_cast<uint8_t>(~(1u << (relSlot & 1u)));
+                    }
                     Core::Logger::Log("BOT_AI", "Bot[%zu] reload complete #%u (cover/patrol anim mag=%u res=%u).",
                                       i + 1, st.reloadsDone,
                                       static_cast<uint32_t>(postMag), static_cast<uint32_t>(postRes));
@@ -11834,24 +12870,62 @@ void TickMainThread(uintptr_t aiBase,
                 st.combatState = CombatState::BurstPause;
                 st.stateTimerSec = 0.25f;
                 st.firstBurstAfterAcquire = true;
-            } else if (!inCombatAwareness && st.combatState != CombatState::Reloading) {
-                st.combatState = CombatState::Idle;
-                st.firstBurstAfterAcquire = true;
-                if (cfg.botAllowWeaponSwap && !swapInFlight && !grenadeInFlight && !crossingInFlight &&
-                    !st.inNativeCover && !wantInteractNow && sinceArmedMs >= 3000ull &&
-                    nowMs >= st.weaponSwapCooldownUntilMs) {
-                    uint32_t curSlot = 0u;
-                    if (Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, curSlot) && curSlot == 1u) {
-                        uint32_t swExc = 0u;
-                        st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
-                        if (SehStartWeaponSwap(aiBase, ent, &swExc) && st.channelDiagLogsLeft > 0u) {
+            } else if ((!inCombatAwareness || st.tacState == TacticalState::InCoverHidden) &&
+                       st.combatState != CombatState::Reloading &&
+                       !wantInteractNow && !crossingInFlight && !grenadeInFlight && !swapInFlight &&
+                       sinceArmedMs >= 2500ull) {
+                if (!inCombatAwareness) {
+                    st.combatState = CombatState::Idle;
+                    st.firstBurstAfterAcquire = true;
+                }
+                uint32_t curSlot = 0u;
+                Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, curSlot);
+                const uint8_t curBit = static_cast<uint8_t>(1u << (curSlot & 1u));
+                const uint8_t otherBit = static_cast<uint8_t>(1u << ((curSlot ^ 1u) & 1u));
+                uint16_t curMag = 0u, curRes = 0u;
+                uint32_t maxMag = 0u;
+                Core::SafeRead(wpn + Game::WeaponOff::kMagAmmo, curMag);
+                Core::SafeRead(wpn + Game::WeaponOff::kReserveAmmo, curRes);
+                Core::SafeRead(wpn + Game::WeaponOff::kMaxMagCapacity, maxMag);
+
+                if (curSlot == 1u && (st.dryWeaponSlotMask & 1u) == 0u &&
+                    cfg.botAllowWeaponSwap && !st.inNativeCover && nowMs >= st.weaponSwapCooldownUntilMs) {
+                    uint32_t swExc = 0u;
+                    st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
+                    if (SehStartWeaponSwap(aiBase, ent, &swExc)) {
+                        AutoTest::OnWeaponLoopEvent(2u);
+                        if (st.channelDiagLogsLeft > 0u) {
                             --st.channelDiagLogsLeft;
                             Core::Logger::Log("BOT_AI", "Bot[%zu] WPN_SWAP secondary->primary exc=0x%08X",
                                               i + 1, swExc);
                             Core::Logger::Flush();
                         }
                     }
+                } else if (curRes > 0u && (curMag == 0u || (maxMag >= 6u && static_cast<uint32_t>(curMag) * 3u <= maxMag))) {
+                    st.nativeReloadTriggered = SehStartReload(ent, aiBase);
+                    st.combatState = CombatState::Reloading;
+                    st.stateTimerSec = cfg.botReloadSec;
+                    AutoTest::OnWeaponLoopEvent(0u);
+                    if (st.channelDiagLogsLeft > 0u) {
+                        --st.channelDiagLogsLeft;
+                        Core::Logger::Log("BOT_AI", "Bot[%zu] PROACTIVE_RELOAD slot=%u mag=%u/%u res=%u",
+                                          i + 1, curSlot, static_cast<uint32_t>(curMag), maxMag, static_cast<uint32_t>(curRes));
+                        Core::Logger::Flush();
+                    }
+                } else if (curMag == 0u && curRes == 0u) {
+                    st.dryWeaponSlotMask |= curBit;
+                    if ((st.dryWeaponSlotMask & otherBit) == 0u && cfg.botAllowWeaponSwap &&
+                        !st.inNativeCover && nowMs >= st.weaponSwapCooldownUntilMs) {
+                        uint32_t swExc = 0u;
+                        st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
+                        if (SehStartWeaponSwap(aiBase, ent, &swExc)) {
+                            AutoTest::OnWeaponLoopEvent(curSlot == 0u ? 1u : 2u);
+                        }
+                    }
                 }
+            } else if (!inCombatAwareness && st.combatState != CombatState::Reloading) {
+                st.combatState = CombatState::Idle;
+                st.firstBurstAfterAcquire = true;
             }
             continue;
         }
@@ -11867,16 +12941,57 @@ void TickMainThread(uintptr_t aiBase,
             Core::SafeRead(wpn + Game::WeaponOff::kReserveAmmo, resAmmo);
             uint32_t curSlot = 0u;
             Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, curSlot);
-            bool swappedToSecondary = false;
-            if (cfg.botAllowWeaponSwap && curSlot == 0u && canPerceiveNow && dist3d < 14.0f &&
-                !st.inNativeCover && !swapInFlight && nowMs >= st.weaponSwapCooldownUntilMs) {
+            const uint8_t curBit = static_cast<uint8_t>(1u << (curSlot & 1u));
+            const uint8_t otherBit = static_cast<uint8_t>(1u << ((curSlot ^ 1u) & 1u));
+            bool swappedWeapon = false;
+
+            if (resAmmo == 0u) {
+                st.dryWeaponSlotMask |= curBit;
+                if ((st.dryWeaponSlotMask & otherBit) == 0u && cfg.botAllowWeaponSwap &&
+                    !swapInFlight && nowMs >= st.weaponSwapCooldownUntilMs) {
+                    if (st.inNativeCover) {
+                        leaveNativeCoverIfActive("ammo_swap");
+                        st.hasCover = false;
+                        st.coverId = 0xFFFFFFFFu;
+                        st.tacState = TacticalState::EngageOpen;
+                    }
+                    uint32_t swExc = 0u;
+                    st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
+                    if (SehStartWeaponSwap(aiBase, ent, &swExc)) {
+                        swappedWeapon = true;
+                        st.combatState = CombatState::BurstPause;
+                        st.stateTimerSec = 1.05f;
+                        st.firstBurstAfterAcquire = true;
+                        AutoTest::OnWeaponLoopEvent(curSlot == 0u ? 1u : 2u);
+                        Core::Logger::Log("BOT_AI",
+                                          "Bot[%zu] WPN_SWAP slot %u->%u (dry mag=0 res=0 exc=0x%08X)",
+                                          i + 1, curSlot, curSlot ^ 1u, swExc);
+                        Core::Logger::Flush();
+                    }
+                }
+            } else if (curSlot == 1u && (st.dryWeaponSlotMask & 1u) == 0u &&
+                       cfg.botAllowWeaponSwap && !st.inNativeCover && !swapInFlight &&
+                       nowMs >= st.weaponSwapCooldownUntilMs && dist3d >= 12.0f) {
                 uint32_t swExc = 0u;
                 st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
                 if (SehStartWeaponSwap(aiBase, ent, &swExc)) {
-                    swappedToSecondary = true;
+                    swappedWeapon = true;
                     st.combatState = CombatState::BurstPause;
                     st.stateTimerSec = 1.05f;
                     st.firstBurstAfterAcquire = true;
+                    AutoTest::OnWeaponLoopEvent(2u);
+                }
+            } else if (cfg.botAllowWeaponSwap && curSlot == 0u && (st.dryWeaponSlotMask & 2u) == 0u &&
+                       canPerceiveNow && dist3d < 12.0f &&
+                       !st.inNativeCover && !swapInFlight && nowMs >= st.weaponSwapCooldownUntilMs) {
+                uint32_t swExc = 0u;
+                st.weaponSwapCooldownUntilMs = nowMs + 4000ull;
+                if (SehStartWeaponSwap(aiBase, ent, &swExc)) {
+                    swappedWeapon = true;
+                    st.combatState = CombatState::BurstPause;
+                    st.stateTimerSec = 1.05f;
+                    st.firstBurstAfterAcquire = true;
+                    AutoTest::OnWeaponLoopEvent(1u);
                     if (st.channelDiagLogsLeft > 0u) {
                         --st.channelDiagLogsLeft;
                         Core::Logger::Log("BOT_AI",
@@ -11886,7 +13001,7 @@ void TickMainThread(uintptr_t aiBase,
                     }
                 }
             }
-            if (!swappedToSecondary) {
+            if (!swappedWeapon) {
                 if (resAmmo == 0u) {
                     st.combatState = CombatState::Idle;
                     if (!st.loggedOutOfAmmo) {
@@ -11894,6 +13009,7 @@ void TickMainThread(uintptr_t aiBase,
                         Core::Logger::Log("BOT_AI", "Bot[%zu] out of ammo (mag=0 res=0).", i + 1);
                         Core::Logger::Flush();
                     }
+                    emitCombatAnomaly(false, 2u, 0u, 0u, curSlot, true);
                     continue;
                 }
                 if (st.inNativeCover) {
@@ -11927,13 +13043,41 @@ void TickMainThread(uintptr_t aiBase,
 
         uint16_t targetHandle = 0;
         Core::SafeRead(targetEnt + Game::EntityOff::kHandle, targetHandle);
+        bool firedThisTickAudit = false;
+        uint8_t noFireReasonAudit = 0u;
+        if (st.combatState == CombatState::Reloading) {
+            noFireReasonAudit = 1u;
+        } else if (magAmmo == 0u) {
+            noFireReasonAudit = 2u;
+        } else if (st.tacState == TacticalState::MoveToCover || st.tacState == TacticalState::Patrol) {
+            noFireReasonAudit = 3u;
+        } else if (st.tacState == TacticalState::InCoverHidden) {
+            noFireReasonAudit = 5u;
+        }
+
+        const float aimAlignDot =
+            st.smoothAimDir[0] * baseAimDir[0] +
+            st.smoothAimDir[1] * baseAimDir[1] +
+            st.smoothAimDir[2] * baseAimDir[2];
+        const bool steepVerticalTarget = hasTargetPos &&
+            ((std::fabs(targetBasePos[2] - botPos[2]) >= 1.5f) || (targetIsDbno && dist2d <= 2.5f));
+        const float frontalAimReadyMin = (aimAlignDot >= 0.965f && !st.acquiredFromRear) ? 0.62f : ((dist3d <= 6.0f) ? 0.88f : 0.90f);
+        const float minFacingDot = steepVerticalTarget ? 0.50f : frontalAimReadyMin;
+        const float minAlignDot  = 0.965f;
+        const bool coverNotReady = inCoverFirePose && (nowMs < st.coverPeekFireReadyMs);
+        const float minCoverFireDot = isV1Plus ? 0.02f : 0.42f;
+        const float minCoverFacingDot = isV1Plus ? 0.35f : 0.72f;
+        const bool coverFacingBypass = (aimAlignDot >= 0.94f) && (toEnemyDot >= minCoverFireDot);
+        const bool facingBlocked = inCoverFirePose
+            ? (coverNotReady || (toEnemyDot < minCoverFireDot) || (!coverFacingBypass && hasFacing && facingDot < minCoverFacingDot))
+            : (hasFacing && facingDot < minFacingDot);
 
         switch (st.combatState) {
             case CombatState::Idle:
                 if (canEngageOrSuppressNow) {
-                    const float reactSec = st.acquiredFromRear
-                        ? (0.35f + 0.06f * static_cast<float>(i % 3u))
-                        : (std::max)(cfg.botReactionSec, (dist3d <= 10.0f) ? 0.22f : 0.28f);
+                    const float reactSec = (st.acquiredFromRear || facingBlocked)
+                        ? (0.28f + 0.05f * static_cast<float>(i % 3u))
+                        : ((dist3d <= 12.0f) ? (std::min)(cfg.botReactionSec, 0.18f) : cfg.botReactionSec);
                     st.combatState = CombatState::Acquiring;
                     st.stateTimerSec = reactSec;
                     st.firstBurstAfterAcquire = true;
@@ -11948,6 +13092,14 @@ void TickMainThread(uintptr_t aiBase,
                     if (!hasRecentTarget) {
                         st.combatState = CombatState::Idle;
                     }
+                    break;
+                }
+                if (facingBlocked || aimAlignDot < 0.955f) {
+                    const float postTurnLockSec = st.acquiredFromRear ? 0.26f : 0.08f;
+                    if (st.stateTimerSec < postTurnLockSec) {
+                        st.stateTimerSec = postTurnLockSec;
+                    }
+                    noFireReasonAudit = coverNotReady ? 5u : 4u;
                     break;
                 }
                 if (st.stateTimerSec <= 0.0f) {
@@ -11977,6 +13129,10 @@ void TickMainThread(uintptr_t aiBase,
                                           i + 1, st.reloadsDone,
                                           static_cast<uint32_t>(postMag), static_cast<uint32_t>(postRes));
                         Core::Logger::Flush();
+                    }
+                    uint32_t relSlot = 0u;
+                    if (Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, relSlot)) {
+                        st.dryWeaponSlotMask &= static_cast<uint8_t>(~(1u << (relSlot & 1u)));
                     }
                     st.combatState = CombatState::BurstPause;
                     st.stateTimerSec = 0.25f;
@@ -12018,23 +13174,11 @@ void TickMainThread(uintptr_t aiBase,
                     break;
                 }
 
-                const float aimAlignDot =
-                    st.smoothAimDir[0] * baseAimDir[0] +
-                    st.smoothAimDir[1] * baseAimDir[1] +
-                    st.smoothAimDir[2] * baseAimDir[2];
-                const bool steepVerticalTarget = hasTargetPos && (std::fabs(targetBasePos[2] - botPos[2]) >= 2.0f) && (dist2d <= 6.5f);
-                const float minFacingDot = steepVerticalTarget ? 0.50f : ((dist3d <= 6.0f) ? 0.78f : 0.86f);
-                const float minAlignDot  = 0.965f;
-                const bool coverNotReady = inCoverFirePose && (nowMs < st.coverPeekFireReadyMs);
-                const float minCoverFireDot = isV1Plus ? 0.02f : 0.42f;
-                const float minCoverFacingDot = isV1Plus ? 0.35f : 0.72f;
-                const bool facingBlocked = inCoverFirePose
-                    ? (coverNotReady || (toEnemyDot < minCoverFireDot) || (hasFacing && facingDot < minCoverFacingDot))
-                    : (hasFacing && facingDot < minFacingDot);
                 if (facingBlocked || aimAlignDot < minAlignDot) {
                     if (st.triggerHeld) {
                         ReleaseTriggerForState(st, aiBase, ent);
                     }
+                    noFireReasonAudit = coverNotReady ? 5u : 4u;
                     break;
                 }
 
@@ -12069,6 +13213,8 @@ void TickMainThread(uintptr_t aiBase,
                     ? static_cast<float>(nowMs - st.targetAcquireTimeMs) * 0.001f
                     : 0.0f;
                 const bool inGracePeriod = (sinceAcquireSec < graceDurSec) || (st.shotsOnCurrentAcquire < graceShots);
+                const bool dbnoCleanFinish = targetIsDbno && dist3d <= 18.0f && (!st.acquiredFromRear || facingDot >= 0.88f);
+                const bool effGrace = inGracePeriod && (!dbnoCleanFinish || st.shotsOnCurrentAcquire == 0u);
                 if (canPerceiveNow && !inGracePeriod) {
                     const float convTau = (st.tacState == TacticalState::CoverAdsFire) ? 1.35f : 3.40f;
                     st.convergenceProgress = (std::min)(1.0f, st.convergenceProgress + dt / convTau);
@@ -12078,7 +13224,7 @@ void TickMainThread(uintptr_t aiBase,
 
                 // Global Attack Token Director: max 2 accurate shooters per target; extras get 3.0x suppressive cone
                 const bool hasAccToken = ClaimOrCheckAccuracyToken(i, targetEnt, dist3d, nowMs);
-                const float tokenMult = hasAccToken ? 1.0f : 3.0f;
+                const float tokenMult = (hasAccToken || dbnoCleanFinish) ? 1.0f : 3.0f;
 
                 const float movePenaltyDeg = (!st.inNativeCover && isMoving)
                     ? (((dist3d <= 10.0f) ? 2.40f : 3.60f) * coneSkillScale)
@@ -12086,7 +13232,7 @@ void TickMainThread(uintptr_t aiBase,
                 const float suppressPenaltyDeg = canSuppressCoverNow ? (1.45f * coneSkillScale) : 0.0f;
                 const float coverAdsTightMult = (st.tacState == TacticalState::CoverAdsFire) ? 0.28f : 1.0f;
                 const float openPostureMult = !st.inNativeCover
-                    ? (isMoving ? 3.30f : (st.crouchPostureActive ? 2.15f : 2.65f))
+                    ? (isMoving ? 1.65f : (st.crouchPostureActive ? 1.15f : 1.35f))
                     : 1.0f;
                 const float blindSpreadMult = (st.tacState == TacticalState::CoverBlindFire) ? 2.25f : 1.0f;
                 const float proneTightMult = (targetIsProne && dist3d <= 18.0f) ? 0.88f : 1.0f;
@@ -12099,23 +13245,32 @@ void TickMainThread(uintptr_t aiBase,
                       suppressPenaltyDeg) * coneSkillScale) *
                     distConeMult * angVelMult * stationaryMult *
                     coverAdsTightMult * openPostureMult * blindSpreadMult * proneTightMult;
-                if (inGracePeriod) {
+                if (effGrace) {
                     if (st.tacState == TacticalState::CoverAdsFire) {
                         dynamicConeDeg = (std::max)(dynamicConeDeg * 1.45f, 1.55f * coneSkillScale);
+                    } else if (st.acquiredFromRear) {
+                        dynamicConeDeg = (std::max)(dynamicConeDeg * 1.85f, 4.20f * coneSkillScale);
                     } else {
-                        dynamicConeDeg = (std::max)(dynamicConeDeg * 2.40f, 5.40f * coneSkillScale);
+                        dynamicConeDeg = (std::max)(dynamicConeDeg * 1.45f, 2.80f * coneSkillScale);
                     }
                 }
+                if (dbnoCleanFinish) {
+                    dynamicConeDeg *= 0.45f;
+                }
                 dynamicConeDeg *= tokenMult;
-                const float minConeFloor = (st.tacState == TacticalState::CoverAdsFire) ? 0.38f : 2.40f;
+                const float minConeFloor = (st.tacState == TacticalState::CoverAdsFire)
+                    ? 0.38f
+                    : (dbnoCleanFinish ? 0.45f : 1.05f);
+                const float maxConeCap = (targetIsDbno && dist3d <= 12.0f && !st.acquiredFromRear) ? 3.20f : 14.50f;
                 const float coneHalfAngleDeg = (cfg.botAimSpreadDeg <= 0.01f)
                     ? 0.0f
-                    : std::clamp(dynamicConeDeg, minConeFloor, 26.00f);
+                    : std::clamp(dynamicConeDeg, minConeFloor, maxConeCap);
 
                 const float recoilClimbDeg = (cfg.botAimSpreadDeg <= 0.01f) ? 0.0f : (std::min)(st.coneBloomDeg * 0.22f, 0.45f);
                 const bool outerWarningRing =
                     (cfg.botAimSpreadDeg > 0.01f) &&
-                    (inGracePeriod || !hasAccToken || canSuppressCoverNow);
+                    !dbnoCleanFinish &&
+                    (effGrace || !hasAccToken || canSuppressCoverNow);
 
                 float spreadAimDir[3]{};
                 SampleSpatialConeDir(st.smoothAimDir, coneHalfAngleDeg, recoilClimbDeg, outerWarningRing, st.prngState, spreadAimDir);
@@ -12132,6 +13287,35 @@ void TickMainThread(uintptr_t aiBase,
                 if (SehWeaponTrigger(wpn, aiBase, 1u, &fp, &fired)) {
                     st.triggerHeld = true;
                     if (fired) {
+                        firedThisTickAudit = true;
+                        float yawErrDeg = 0.0f, pitchErrDeg = 0.0f;
+                        if (AutoTest::IsEnabled() || HumanRecorder::IsActive()) {
+                            float apCurYaw = 0.0f, apCurPitch = 0.0f, apTgtYaw = 0.0f, apTgtPitch = 0.0f;
+                            Core::SafeRead(ent + Game::PlayerOff::kAimParamsBase + 0x0, apCurYaw);
+                            Core::SafeRead(ent + Game::PlayerOff::kAimParamsBase + 0x4, apCurPitch);
+                            Core::SafeRead(ent + Game::PlayerOff::kAimParamsBase + 0x8, apTgtYaw);
+                            Core::SafeRead(ent + Game::PlayerOff::kAimParamsBase + 0xC, apTgtPitch);
+                            auto wrapPiAbs = [](float a) -> float {
+                                constexpr float kPi = 3.14159265f;
+                                while (a > kPi) a -= 2.0f * kPi;
+                                while (a < -kPi) a += 2.0f * kPi;
+                                return std::fabs(a);
+                            };
+                            yawErrDeg = wrapPiAbs(apCurYaw - apTgtYaw) * 57.29578f;
+                            pitchErrDeg = std::fabs(apCurPitch - apTgtPitch) * 57.29578f;
+                        }
+                        if (AutoTest::IsEnabled()) {
+                            AutoTest::OnBotAimFireAudit(
+                                i, static_cast<uint8_t>(bot.team), yawErrDeg, pitchErrDeg,
+                                hasTargetPos ? (targetBasePos[2] - botPos[2]) : 0.0f);
+                        }
+                        if (HumanRecorder::IsActive()) {
+                            recBots[i].aimYawErrDeg = yawErrDeg;
+                            recBots[i].aimPitchErrDeg = pitchErrDeg;
+                            if (targetEnt != 0u && targetEnt == localPlayerEnt) {
+                                HumanRecorder::OnBotFiredAtHuman(static_cast<uint32_t>(i), nowMs);
+                            }
+                        }
                         ++st.shotsFired;
                         ++st.burstShots;
                         const float bloomAddMult = (st.tacState == TacticalState::CoverAdsFire)
@@ -12178,15 +13362,30 @@ void TickMainThread(uintptr_t aiBase,
                                 static_cast<uint32_t>(targetEnt), fireTargetHp);
                             Core::Logger::Flush();
                         }
+                    } else {
+                        noFireReasonAudit = 7u;
                     }
                 }
                 break;
             }
         }
+        {
+            uint16_t resSnap = 0u;
+            uint32_t slotSnap = 0u;
+            Core::SafeRead(wpn + Game::WeaponOff::kReserveAmmo, resSnap);
+            Core::SafeRead(ent + Game::PlayerOff::kActiveWeaponSlot, slotSnap);
+            emitCombatAnomaly(firedThisTickAudit, noFireReasonAudit, magAmmo, resSnap, slotSnap, (magAmmo == 0u && resSnap == 0u));
+        }
     }
 
     if (AutoTest::IsEnabled()) {
         AutoTest::ObserveScoreboardMetrics(aiBase, sbUserIds, sbTeams, sbPolicies, clampedCount, nowMs);
+    }
+    if (HumanRecorder::IsActive()) {
+        if (recHumanDmgDelta > 0.5f) {
+            HumanRecorder::OnHumanDamaged(recHumanDmgDelta, recHuman.hp, recHuman, recBots, clampedCount, nowMs);
+        }
+        HumanRecorder::OnTick(recHuman, recBots, clampedCount, nowMs);
     }
 }
 

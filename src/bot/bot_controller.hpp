@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace BotController {
 
@@ -48,8 +49,16 @@ void NotifyBotSpawnedAtGroup(int botSlot,
                              const float spawnPos[3],
                              uint64_t nowMs) noexcept;
 
+bool IsTeamSpawnPressured(uint32_t team, uint64_t nowMs) noexcept;
+bool IsPosInEnemyBaseZoneSafe(uint32_t myTeam, const float pos[3]) noexcept;
+bool IsPosInNonMissionKillZoneSafe(uintptr_t aiBase, const float pos[3], uint32_t team) noexcept;
+bool IsPosOutsideMapEnvelopeSafe(const float pos[3]) noexcept;
+bool IsBotSafeForSquadSpawn(size_t slotIdx, uint64_t nowMs) noexcept;
+
 void SetEnabled(bool enabled) noexcept;
 bool IsEnabled() noexcept;
+void SetPluginsDirectory(const std::wstring& pluginsDir) noexcept;
+void ShutdownBrainHost() noexcept;
 void SetCoverTestMode(bool enabled) noexcept;
 bool IsCoverTestMode() noexcept;
 void SetCoverRecEnabled(bool enabled) noexcept;
