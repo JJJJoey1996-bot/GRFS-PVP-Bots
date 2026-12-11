@@ -1,5 +1,6 @@
 #include "probe/pvp_probe.hpp"
 #include "autotest/self_test.hpp"
+#include "autotest/human_recorder.hpp"
 #include "bot/bot_controller.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
@@ -348,6 +349,7 @@ void ClearSpawnQueue() noexcept {
 
 void ClearBotRegistry(uintptr_t newRulesMgr) noexcept {
     BotController::ResetAll();
+    BotController::ShutdownBrainHost();
     ClearSpawnQueue();
     std::memset(g_recentSpawns, 0, sizeof(g_recentSpawns));
     std::memset(g_lastTeamPickedGrp, 0, sizeof(g_lastTeamPickedGrp));
@@ -3575,6 +3577,55 @@ bool SehCallSpawnGroupSetActive(uintptr_t aiBase,
     }
 }
 
+bool TryResolveGroupSampleSpawnPos(uintptr_t aiBase, uintptr_t grp, float outPos[3]) noexcept {
+    if (!aiBase || !grp || !outPos) return false;
+    uintptr_t childGaos[20]{};
+    size_t childCnt = 0u;
+    for (uint32_t s = 0u; s < 20u; ++s) {
+        uintptr_t cGao = 0u;
+        if (Core::SafeRead(grp + Game::SpawnGroupOff::kSpawningPosList + s * 4u, cGao) && cGao != 0u) {
+            childGaos[childCnt++] = cGao;
+        }
+    }
+    if (childCnt > 0u) {
+        uintptr_t mgrPtr = 0u;
+        int32_t count = 0;
+        uintptr_t dataPtr = 0u;
+        if (Core::SafeRead(aiBase + Game::AiRva::kAiSpawningPosManagerPtr, mgrPtr) && mgrPtr != 0u &&
+            Core::SafeRead(mgrPtr + Game::SpawnPosOff::kMgrCount, count) && count > 0 && count <= 256 &&
+            Core::SafeRead(mgrPtr + Game::SpawnPosOff::kMgrDataPtr, dataPtr) && dataPtr != 0u) {
+            for (int32_t idx = 0; idx < count; ++idx) {
+                uintptr_t spPtr = 0u;
+                if (!Core::SafeRead(dataPtr + static_cast<size_t>(idx) * 4u, spPtr) || !spPtr) continue;
+                uintptr_t spGao = 0u;
+                if (!Core::SafeRead(spPtr + Game::EntityOff::kGao, spGao) || spGao == 0u) continue;
+                for (size_t c = 0u; c < childCnt; ++c) {
+                    if (childGaos[c] == spGao) {
+                        if (Core::SafeReadBytes(spPtr + Game::SpawnPosOff::kPos, outPos, sizeof(float) * 3u)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Core::SafeReadBytes(grp + Game::SpawnGroupOff::kPos, outPos, sizeof(float) * 3u);
+}
+
+struct ActiveSpawnGroupInfo {
+    uintptr_t grp = 0u;
+    uint32_t  grpTeam = 0u;
+};
+
+bool ValidateSpawnPos(const float pos[3],
+                      const float localPos[3],
+                      bool hasLocalPos,
+                      bool strictZ,
+                      bool isDx11,
+                      uintptr_t exeBase,
+                      uintptr_t aiBase = 0u,
+                      uint32_t team = 0u) noexcept;
+
 void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
                                      uint32_t rulesMgr,
                                      uint32_t matchState,
@@ -3596,7 +3647,9 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
     if (matchIsOnline && !matchIsHostAuth) return;
     if (matchState < 4u || matchState > 7u) return;
 
-    if (!g_cfg.alwaysEnableSecondarySpawns) {
+    const bool allowActivation = g_cfg.alwaysEnableSecondarySpawns;
+
+    if (!allowActivation) {
         if (!s_forcedActiveGrps.empty()) {
             size_t reverted = 0u;
             for (uintptr_t grp : s_forcedActiveGrps) {
@@ -3608,12 +3661,14 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
                     }
                 }
             }
-            Core::Logger::Log("SEC_SPAWN", "Reverted %zu/%zu forced secondary spawn group(s) back to default.",
+            Core::Logger::Log("SEC_SPAWN", "Reverted %zu/%zu forced secondary spawn group(s) back to stock rules.",
                               reverted, s_forcedActiveGrps.size());
             Core::Logger::Flush();
             s_forcedActiveGrps.clear();
         }
-        return;
+        if (s_loggedMapDump) {
+            return;
+        }
     }
 
     if (s_lastTickMs != 0ull && (nowMs - s_lastTickMs) < 250ull) {
@@ -3712,6 +3767,10 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
         Core::Logger::Flush();
     }
 
+    if (!allowActivation) {
+        return;
+    }
+
     for (uint32_t g = 0; g < clampedGrps; ++g) {
         uintptr_t grp = 0;
         if (!Core::SafeRead(grpDataPtr + g * 4u, grp) || !grp) continue;
@@ -3735,6 +3794,30 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
         if (!eligible || liveAct != 0u) {
             continue;
         }
+
+        // Pre-validate DLC/custom secondary group geometry before exposing it to human deploy UI or bots
+        float samplePos[3]{};
+        if (TryResolveGroupSampleSpawnPos(aiBase, grp, samplePos)) {
+            const uint32_t checkTeam = (team == 1u || team == 2u) ? team : 1u;
+            bool groupGeomOk = ValidateSpawnPos(samplePos, nullptr, false, false, g_isDx11, g_exeBase, aiBase, checkTeam);
+            if (groupGeomOk && team == 0u &&
+                BotController::IsPosInNonMissionKillZoneSafe(aiBase, samplePos, 1u) &&
+                BotController::IsPosInNonMissionKillZoneSafe(aiBase, samplePos, 2u)) {
+                groupGeomOk = false;
+            }
+            if (!groupGeomOk) {
+                if (s_activationLogsLeft > 0u) {
+                    --s_activationLogsLeft;
+                    Core::Logger::Log(
+                        "SEC_SPAWN",
+                        "Skipped unsafe/OOB DLC secondary grp=0x%08X team=%u pos=(%.1f,%.1f,%.1f)",
+                        static_cast<uint32_t>(grp), team, samplePos[0], samplePos[1], samplePos[2]);
+                    Core::Logger::Flush();
+                }
+                continue;
+            }
+        }
+
         uint32_t exc = 0u;
         const bool okAct = SehCallSpawnGroupSetActive(aiBase, grp, 1u, &exc);
         if (okAct && exc == 0u) {
@@ -3757,8 +3840,8 @@ void EnforcePermanentSecondarySpawns(uintptr_t aiBase,
 
 void CollectActiveTeamSpawnGroups(uintptr_t aiBase,
                                   uint32_t targetTeam,
-                                  std::vector<uintptr_t>& outPrimary,
-                                  std::vector<uintptr_t>& outSecondary) noexcept {
+                                  std::vector<ActiveSpawnGroupInfo>& outPrimary,
+                                  std::vector<ActiveSpawnGroupInfo>& outSecondary) noexcept {
     outPrimary.clear();
     outSecondary.clear();
     if (!aiBase || targetTeam == 0u) return;
@@ -3789,9 +3872,9 @@ void CollectActiveTeamSpawnGroups(uintptr_t aiBase,
         }
         if ((flags & 0x08u) != 0u && liveActive != 0u && (grpTeam == targetTeam || grpTeam == 0u)) {
             if (defaultActive == 0u) {
-                outSecondary.push_back(grp);
+                outSecondary.push_back(ActiveSpawnGroupInfo{ grp, grpTeam });
             } else {
-                outPrimary.push_back(grp);
+                outPrimary.push_back(ActiveSpawnGroupInfo{ grp, grpTeam });
             }
         }
     }
@@ -3802,7 +3885,10 @@ bool ValidateSpawnPos(const float pos[3],
                       bool hasLocalPos,
                       bool strictZ,
                       bool isDx11,
-                      uintptr_t exeBase) noexcept {
+                      uintptr_t exeBase,
+                      uintptr_t aiBase,
+                      uint32_t team) noexcept {
+    if (!pos) return false;
     const float x = pos[0], y = pos[1], z = pos[2];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         return false;
@@ -3814,6 +3900,13 @@ bool ValidateSpawnPos(const float pos[3],
         return false;
     }
     if (hasLocalPos && strictZ && std::fabs(z - localPos[2]) > 40.0f) {
+        return false;
+    }
+    if (aiBase != 0u && (team == 1u || team == 2u) &&
+        BotController::IsPosInNonMissionKillZoneSafe(aiBase, pos, team)) {
+        return false;
+    }
+    if (BotController::IsPosOutsideMapEnvelopeSafe(pos)) {
         return false;
     }
     if (isDx11 && exeBase != 0) {
@@ -3828,6 +3921,20 @@ bool ValidateSpawnPos(const float pos[3],
         bool headClear = true;
         if (BotController::ProbeWorldRayClearDx11(exeBase, headS, headE, &headClear) && !headClear) {
             return false; // Buried beneath solid geometry / floor
+        }
+        // Reject points trapped inside solid props/containers/models
+        static constexpr float kCardinal[4][2]{ {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f} };
+        int blockedRays = 0;
+        const float midS[3]{ x, y, z + 0.95f };
+        for (int r = 0; r < 4; ++r) {
+            const float midE[3]{ x + kCardinal[r][0] * 0.55f, y + kCardinal[r][1] * 0.55f, z + 0.95f };
+            bool rayClear = true;
+            if (BotController::ProbeWorldRayClearDx11(exeBase, midS, midE, &rayClear) && !rayClear) {
+                ++blockedRays;
+            }
+        }
+        if (blockedRays >= 3) {
+            return false;
         }
     }
     return true;
@@ -3939,41 +4046,44 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
         return minD;
     };
 
-    const uint8_t botPolicy = static_cast<uint8_t>(
-        AutoTest::IsEnabled()
-            ? ((targetTeam == 1u) ? g_cfg.autoTestTeam1Policy : ((targetTeam == 2u) ? g_cfg.autoTestTeam2Policy : 0u))
-            : g_cfg.botAiPolicy);
+    const uint8_t botPolicy = AutoTest::IsEnabled()
+        ? AutoTest::GetEffectiveTeamPolicy(targetTeam, static_cast<uint8_t>(g_cfg.botAiPolicy))
+        : static_cast<uint8_t>(g_cfg.botAiPolicy);
     const ULONGLONG nowMs = GetTickCount64();
 
-    std::vector<uintptr_t> primaryGroups;
-    std::vector<uintptr_t> secondaryGroups;
+    std::vector<ActiveSpawnGroupInfo> primaryGroups;
+    std::vector<ActiveSpawnGroupInfo> secondaryGroups;
     CollectActiveTeamSpawnGroups(aiBase, targetTeam, primaryGroups, secondaryGroups);
     struct GroupSpawnCand {
         float pos[3]{};
         uintptr_t grp = 0;
+        uint32_t grpTeam = 0;
         bool isSecondary = false;
+        bool isNeutralAltDeploy = false;
         float minAllyClr = 0.0f;
         float minEnemyDist = 999.0f;
         BotController::SpawnDangerEval danger{};
     };
     std::vector<GroupSpawnCand> groupCands;
-    auto probeGroupList = [&](const std::vector<uintptr_t>& grps, bool isSecondary) {
-        for (uintptr_t grp : grps) {
+    auto probeGroupList = [&](const std::vector<ActiveSpawnGroupInfo>& grps, bool isSecondary) {
+        for (const auto& gi : grps) {
             uintptr_t sp = 0;
             uint32_t exc = 0;
-            if (SehCallNativePickPvpSpawnPos(aiBase, reinterpret_cast<void*>(grp), targetTeam, &sp, &exc) && sp != 0) {
+            if (SehCallNativePickPvpSpawnPos(aiBase, reinterpret_cast<void*>(gi.grp), targetTeam, &sp, &exc) && sp != 0) {
                 float p[3]{};
                 if (Core::SafeReadBytes(sp + Game::SpawnPosOff::kPos, p, sizeof(p)) &&
-                    ValidateSpawnPos(p, localPos, hasLocalPos, true, g_isDx11, g_exeBase)) {
+                    ValidateSpawnPos(p, localPos, hasLocalPos, true, g_isDx11, g_exeBase, aiBase, targetTeam)) {
                     GroupSpawnCand c{};
                     c.pos[0] = p[0];
                     c.pos[1] = p[1];
                     c.pos[2] = p[2];
-                    c.grp = grp;
+                    c.grp = gi.grp;
+                    c.grpTeam = gi.grpTeam;
                     c.isSecondary = isSecondary;
+                    c.isNeutralAltDeploy = isSecondary && (gi.grpTeam == 0u);
                     c.minAllyClr = computeMinClr(p);
                     c.minEnemyDist = computeMinEnemyDist(p);
-                    c.danger = BotController::EvaluateSpawnCandidate(targetTeam, botPolicy, grp, isSecondary, p, nowMs);
+                    c.danger = BotController::EvaluateSpawnCandidate(targetTeam, botPolicy, gi.grp, isSecondary, p, nowMs);
                     groupCands.push_back(c);
                 }
             }
@@ -4089,18 +4199,40 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
                 if (c.danger.groupOnHotCooldown) sc -= 55.0f;
                 sc += std::min(c.minAllyClr, 5.0f) * 1.2f;
                 if (c.minAllyClr < 2.0f) sc -= 8.0f;
+                if (c.isSecondary && !c.danger.groupOnHotCooldown &&
+                    c.minEnemyDist >= 28.0f && c.danger.earlyDeathHeat < 0.45f) {
+                    if (c.isNeutralAltDeploy) {
+                        // Neutral Alternate Deployment: strong midfield flank & anti-camp breaker, avoid feeding into wipe waves
+                        sc += 18.0f;
+                        if ((spawnOrdinal % 3u) != 0u) {
+                            sc += 10.0f;
+                        }
+                        if (wavePressure) {
+                            sc -= 14.0f;
+                        }
+                    } else {
+                        // Team Secondary Respawn Base (20-spawn home-side fallback): reliable regroup base under pressure
+                        sc += 14.0f;
+                        if ((spawnOrdinal % 2u) == 1u) {
+                            sc += 6.0f;
+                        }
+                        if (wavePressure || teamDisadvantaged) {
+                            sc += 38.0f;
+                        }
+                    }
+                }
                 if (anyPrimaryCamped || teamDisadvantaged) {
                     if (c.isSecondary && !c.danger.groupOnHotCooldown &&
-                        c.minEnemyDist >= 30.0f && c.danger.earlyDeathHeat < 0.40f && c.danger.deathHeat < 0.85f) {
-                        sc += 28.0f;
+                        c.minEnemyDist >= 28.0f && c.danger.earlyDeathHeat < 0.45f && c.danger.deathHeat < 0.95f) {
+                        sc += c.isNeutralAltDeploy ? 48.0f : 30.0f;
                     } else if (!c.isSecondary && anyPrimaryCamped) {
-                        sc -= 28.0f;
+                        sc -= 45.0f;
                     }
                 }
                 if (rallyGrp != 0u && c.grp == rallyGrp && !c.danger.groupOnHotCooldown && c.minEnemyDist >= 24.0f) {
                     sc += 24.0f;
-                } else if (prevTeamGrp != 0u && c.grp != prevTeamGrp) {
-                    sc += 5.0f;
+                } else if (prevTeamGrp != 0u && groupCands.size() > 1u) {
+                    sc += (c.grp != prevTeamGrp) ? 5.0f : -10.0f;
                 }
                 sc += static_cast<float>((idx + spawnOrdinal) % groupCands.size()) * 0.15f;
                 return sc;
@@ -4136,6 +4268,131 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
             rallyWaveUsed = (activeRallyGrp != 0u && chosen.grp == activeRallyGrp && !chosen.danger.groupOnHotCooldown && chosen.minEnemyDist >= 24.0f);
         }
 
+        // Safe Tactical Squad-Spawn Fallback when no safe secondary deployment group is available
+        bool anySafeSecondary = false;
+        float primaryCenter[3]{};
+        size_t primaryCount = 0u;
+        bool anyPrimCampGroup = false;
+        bool anyTeamDisadvGroup = false;
+        for (const auto& c : groupCands) {
+            if (c.isSecondary && !c.danger.groupOnHotCooldown && c.minEnemyDist >= 28.0f && c.danger.earlyDeathHeat < 0.45f) {
+                anySafeSecondary = true;
+            }
+            if (!c.isSecondary) {
+                primaryCenter[0] += c.pos[0];
+                primaryCenter[1] += c.pos[1];
+                primaryCenter[2] += c.pos[2];
+                ++primaryCount;
+            }
+            if (c.danger.primaryBaseCamped) anyPrimCampGroup = true;
+            if (c.danger.teamDisadvantaged) anyTeamDisadvGroup = true;
+        }
+        if (primaryCount > 0u) {
+            const float inv = 1.0f / static_cast<float>(primaryCount);
+            primaryCenter[0] *= inv;
+            primaryCenter[1] *= inv;
+            primaryCenter[2] *= inv;
+        }
+        const bool teamPressuredOverall = (botPolicy >= 9u) &&
+            (anyPrimCampGroup || anyTeamDisadvGroup || BotController::IsTeamSpawnPressured(targetTeam, nowMs));
+        if (!anySafeSecondary && botPolicy >= 9u && (teamPressuredOverall || (spawnOrdinal % 3u == 2u))) {
+            bool foundSquadSpot = false;
+            float bestSquadScore = -1e9f;
+            float bestSquadPos[3]{};
+            float bestSquadClr = 0.0f;
+            float bestSquadEnemyDist = 999.0f;
+            float bestSquadHeat = 0.0f;
+
+            for (uint32_t b = 0; b < botCnt; ++b) {
+                if (!g_bots[b].pGao || !g_bots[b].entity || g_bots[b].team != targetTeam) continue;
+                if (!BotController::IsBotSafeForSquadSpawn(b, nowMs)) continue;
+                float bHp2 = 0.0f;
+                uint16_t bHFlags = 0u;
+                if (!Core::SafeRead(g_bots[b].entity + Game::PlayerOff::kHealth2, bHp2) ||
+                    !Core::SafeRead(g_bots[b].entity + Game::PlayerOff::kHealthFlags, bHFlags) ||
+                    bHp2 < 75.0f || (bHFlags & 0x02u) == 0u) {
+                    continue;
+                }
+                float allyPos[3]{};
+                if (!TryReadGaoPos(static_cast<uint32_t>(g_bots[b].pGao), allyPos)) continue;
+                if (BotController::IsPosInEnemyBaseZoneSafe(targetTeam, allyPos)) continue;
+                if (computeMinEnemyDist(allyPos) < 28.0f) continue;
+                if (primaryCount > 0u) {
+                    const float pdx = allyPos[0] - primaryCenter[0];
+                    const float pdy = allyPos[1] - primaryCenter[1];
+                    if ((pdx * pdx + pdy * pdy) < (25.0f * 25.0f)) continue;
+                }
+
+                for (uint32_t k = 0u; k < 6u; ++k) {
+                    const float ang = static_cast<float>((spawnOrdinal + k) % 6u) * 1.0471975f;
+                    const float cand[3]{ allyPos[0] + std::cos(ang) * 2.2f, allyPos[1] + std::sin(ang) * 2.2f, allyPos[2] };
+                    if (!ValidateSpawnPos(cand, localPos, hasLocalPos, false, g_isDx11, g_exeBase, aiBase, targetTeam)) continue;
+                    if (BotController::IsPosInEnemyBaseZoneSafe(targetTeam, cand)) continue;
+                    if (g_isDx11 && g_exeBase != 0) {
+                        const float hS[3]{ allyPos[0], allyPos[1], allyPos[2] + 0.90f };
+                        const float hE[3]{ cand[0], cand[1], cand[2] + 0.90f };
+                        bool hClear = true;
+                        if (BotController::ProbeWorldRayClearDx11(g_exeBase, hS, hE, &hClear) && !hClear) continue;
+                    }
+                    const float candAllyClr = computeMinClr(cand);
+                    if (candAllyClr < 1.5f) continue;
+                    const float candEnemyDist = computeMinEnemyDist(cand);
+                    if (candEnemyDist < 24.0f) continue;
+
+                    const auto candDanger = BotController::EvaluateSpawnCandidate(targetTeam, botPolicy, 0u, true, cand, nowMs);
+                    if (candDanger.deathHeat >= 0.8f) continue;
+
+                    bool anyEnemyLos = false;
+                    if (g_isDx11 && g_exeBase != 0) {
+                        const float candEye[3]{ cand[0], cand[1], cand[2] + 1.45f };
+                        for (const auto& en : enemies) {
+                            const float enEye[3]{ en[0], en[1], en[2] + 1.45f };
+                            bool losClear = true;
+                            if (BotController::ProbeWorldRayClearDx11(g_exeBase, enEye, candEye, &losClear) && losClear) {
+                                anyEnemyLos = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (anyEnemyLos) continue;
+
+                    const float sc = (std::min)(candEnemyDist, 85.0f) - candDanger.deathHeat * 15.0f + (std::min)(candAllyClr, 4.0f) * 1.5f;
+                    if (sc > bestSquadScore) {
+                        bestSquadScore = sc;
+                        bestSquadPos[0] = cand[0];
+                        bestSquadPos[1] = cand[1];
+                        bestSquadPos[2] = cand[2];
+                        bestSquadClr = candAllyClr;
+                        bestSquadEnemyDist = candEnemyDist;
+                        bestSquadHeat = candDanger.deathHeat;
+                        foundSquadSpot = true;
+                    }
+                }
+            }
+
+            if (foundSquadSpot) {
+                outPos[0] = bestSquadPos[0];
+                outPos[1] = bestSquadPos[1];
+                outPos[2] = bestSquadPos[2];
+                applySafeNudge(outPos, bestSquadClr);
+                recordRecentSpawn(outPos);
+                BotController::NotifyBotSpawnedAtGroup(botSlot, targetTeam, botPolicy, 0u, true, teamPressuredOverall, outPos, nowMs);
+                AutoTest::OnBotSpawnSelected(botSlot, static_cast<uint8_t>(targetTeam), botPolicy, true, teamPressuredOverall, outPos, nowMs);
+                HumanRecorder::OnBotSpawned(targetTeam, true, true, teamPressuredOverall, outPos, nowMs);
+                if (teamPressuredOverall) {
+                    AutoTest::OnTacticalDecision(4u);
+                }
+                Core::Logger::Log(
+                    "SPAWN_POS",
+                    "src=squad_spawn pol=%u team=%u cls=%u(%s) picked=(%.2f,%.2f,%.2f) minClr=%.1fm minEnemy=%.1fm heat=%.2f antiCamp=%d",
+                    static_cast<uint32_t>(botPolicy), targetTeam,
+                    static_cast<uint32_t>(classId), ClassTagAscii(classId),
+                    outPos[0], outPos[1], outPos[2], bestSquadClr, bestSquadEnemyDist, bestSquadHeat,
+                    teamPressuredOverall ? 1 : 0);
+                return true;
+            }
+        }
+
         const GroupSpawnCand& picked = groupCands[chosenIdx];
         if (targetTeam == 1u || targetTeam == 2u) {
             g_lastTeamPickedGrp[targetTeam] = picked.grp;
@@ -4147,16 +4404,20 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
         recordRecentSpawn(outPos);
         BotController::NotifyBotSpawnedAtGroup(botSlot, targetTeam, botPolicy, picked.grp, picked.isSecondary, antiCampRedirect, outPos, nowMs);
         AutoTest::OnBotSpawnSelected(botSlot, static_cast<uint8_t>(targetTeam), botPolicy, picked.isSecondary, antiCampRedirect, outPos, nowMs);
+        HumanRecorder::OnBotSpawned(targetTeam, picked.isSecondary, false, antiCampRedirect, outPos, nowMs);
         if (antiCampRedirect) {
             AutoTest::OnTacticalDecision(4u);
         }
         if (rallyWaveUsed) {
             AutoTest::OnTacticalDecision(6u);
         }
+        const char* srcLabel = picked.isSecondary
+            ? (picked.isNeutralAltDeploy ? "native_alt_deploy" : "native_sec_base")
+            : "native_primary";
         Core::Logger::Log(
             "SPAWN_POS",
             "src=%s pol=%u grp=0x%08X team=%u cls=%u(%s) picked=(%.2f,%.2f,%.2f) minClr=%.1fm minEnemy=%.1fm heat=%.2f early=%.2f antiCamp=%d",
-            picked.isSecondary ? "native_secondary" : "native_primary",
+            srcLabel,
             static_cast<uint32_t>(botPolicy),
             static_cast<uint32_t>(picked.grp), targetTeam,
             static_cast<uint32_t>(classId), ClassTagAscii(classId),
@@ -4173,7 +4434,7 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
     uint32_t nativeExc = 0;
     if (SehCallNativePickPvpSpawnPos(aiBase, nullptr, targetTeam, &nativeSp, &nativeExc) && nativeSp != 0) {
         if (Core::SafeReadBytes(nativeSp + Game::SpawnPosOff::kPos, nativePos, sizeof(nativePos)) &&
-            ValidateSpawnPos(nativePos, localPos, hasLocalPos, true, g_isDx11, g_exeBase)) {
+            ValidateSpawnPos(nativePos, localPos, hasLocalPos, true, g_isDx11, g_exeBase, aiBase, targetTeam)) {
             nativeMinClr = computeMinClr(nativePos);
             if (nativeMinClr >= 2.0f) {
                 outPos[0] = nativePos[0];
@@ -4232,7 +4493,7 @@ bool PickMapSpawnPoint(uintptr_t aiBase,
             if (!Core::SafeRead(sp + Game::SpawnPosOff::kEnabled, enabled) || enabled == 0u) continue;
             float pos[3]{};
             if (!Core::SafeReadBytes(sp + Game::SpawnPosOff::kPos, pos, sizeof(pos))) continue;
-            if (!ValidateSpawnPos(pos, localPos, hasLocalPos, strictZ, g_isDx11, g_exeBase)) {
+            if (!ValidateSpawnPos(pos, localPos, hasLocalPos, strictZ, g_isDx11, g_exeBase, aiBase, targetTeam)) {
                 ++rejectedCount;
                 continue;
             }
@@ -7372,7 +7633,7 @@ DWORD WINAPI WorkerProc(LPVOID) {
     uiBridge.onToggleLanguage       = &UiToggleLanguage;
     BotOverlay::Init(uiBridge);
 
-    Core::Logger::Log("INIT", "GRFS_PvpBots v0.37.0-alpha (Pre-Match Lobby Session Roster Injection + 2-PC Sync + V10 AI + F8 UI) started. exeBase=0x%08X isDx11=%d",
+    Core::Logger::Log("INIT", "GRFS_PvpBots v0.38.0-alpha (Pre-Match Lobby Session Roster Injection + 2-PC Sync + V11 Modular AI + F8 UI) started. exeBase=0x%08X isDx11=%d",
                       static_cast<uint32_t>(g_exeBase), g_isDx11 ? 1 : 0);
     Core::Logger::Log("INIT", "Hotkeys: F8(Menu)=0x%02X F6(+1Enemy)=0x%02X F7(+1Ally/Shift+F7=Respawn)=0x%02X F12(Fill6v6)=0x%02X DebugHotkeys=%s",
                       g_cfg.uiMenuKey, g_cfg.spawnBodyKey, g_cfg.joinFakePeerKey, g_cfg.fill6v6Key,
@@ -7623,8 +7884,8 @@ DWORD WINAPI WorkerProc(LPVOID) {
             if (BotOverlay::TryAttach(g_exeBase) && !uiWelcomeShown) {
                 uiWelcomeShown = true;
                 BotOverlay::ShowToast(
-                    IsUiZh() ? L"GRFS PvP Bots v0.37.0 已就绪  [F8] 控制台  [F6] +1敌方  [F7] +1友方  [F12] 6v6"
-                             : L"GRFS PvP Bots v0.37.0 Ready  [F8] Menu  [F6] +Enemy  [F7] +Ally  [F12] 6v6",
+                    IsUiZh() ? L"GRFS PvP Bots v0.38.0 已就绪  [F8] 控制台  [F6] +1敌方  [F7] +1友方  [F12] 6v6"
+                             : L"GRFS PvP Bots v0.38.0 Ready  [F8] Menu  [F6] +Enemy  [F7] +Ally  [F12] 6v6",
                     4500u);
             }
         }
@@ -7816,12 +8077,14 @@ void Init(HMODULE selfModule) {
     }
 
     g_uiLanguage.store(g_cfg.uiLanguage, std::memory_order_release);
+    BotController::SetPluginsDirectory(pluginDir);
     BotController::SetEnabled(g_cfg.botAiAutoStart);
     BotController::SetCoverTestMode(g_cfg.botCoverTestMode);
     BotController::SetCoverRecEnabled(g_cfg.coverRecAutoStart);
 
     Core::Logger::Init(gameRoot + g_cfg.logFile);
     AutoTest::Init(g_cfg, gameRoot, reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    HumanRecorder::Init(g_cfg, gameRoot);
     if (g_cfg.disablePunkBuster) {
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -7840,6 +8103,7 @@ void Shutdown() {
     BotController::SetEnabled(false);
     BotController::ResetCoverRecorder();
     BotController::ResetAll();
+    BotController::ShutdownBrainHost();
     if (g_stopEvent) {
         SetEvent(g_stopEvent);
     }
@@ -7850,6 +8114,7 @@ void Shutdown() {
     }
     BotOverlay::Shutdown();
     AutoTest::Shutdown();
+    HumanRecorder::Shutdown();
     RemoveOnlineModeUpdateHook("Shutdown fallback");
     RemoveRosterHooks("Shutdown fallback");
     if (g_playerLoadoutHookActive.load(std::memory_order_acquire)) {
