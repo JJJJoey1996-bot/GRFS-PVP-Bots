@@ -2,7 +2,7 @@
 schema: grfs-pvp-bots-agents/v2
 project: "GRFS PVP AI Bots (Tom Clancy's Ghost Recon: Future Soldier PC v1.8)"
 stage:
-  version: "v0.37.0-alpha"
+  version: "v0.38.0-alpha"
   status: "Alpha (2-PC Host+Client & Headless Multi-Map Verified)"
   gate: "M5 Verified -> M6 (All-Mode Objectives & Broad Multi-PC Endurance)"
 paths:
@@ -32,7 +32,7 @@ hard_guardrails:
   - "ALWAYS verify live vtable/ApiTable slot pointers in Ensure*HookInstalled() rather than trusting cached g_*HookActive booleans."
   - "KEEP PinMatchHostToLobbyHost (kExcludeLocalHostFlag / kDemoteHostOnTieFlag) and AI_EntityPlayer NetVar sync hooks (vt[+0x94/+0x3EC/+0x408] + kMarkNetVarDirty) active so unpatched remote clients receive full bot animations and head meshes."
   - "ALWAYS lock RefreshTeamBaseZones to Primary Home Base groups (kDefaultActive != 0); NEVER let Permanent Secondary Deployment Locations inflate enemy-base No-Go Zones."
-  - "KEEP botAiPolicy bounds in src/core/config.cpp synced with max policy (currently 10), and NEVER alter locked 3A spatial cone accuracy parameters during tactical AI evolution."
+  - "KEEP botAiPolicy bounds in src/core/config.cpp synced with max policy (currently 11), and NEVER alter locked 3A spatial cone accuracy parameters during tactical AI evolution."
   - "NEVER use `&&` or `||` in PowerShell 5.1; use `;` and check $LASTEXITCODE."
 re_discipline:
   - "1. LOOKUP FIRST: Read docs/DEVELOPER_HANDOFF.md, re/addresses_bot.tsv, re/structs.md, and src/game/managers.hpp BEFORE running any disassembly query."

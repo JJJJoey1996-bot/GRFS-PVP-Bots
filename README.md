@@ -1,8 +1,8 @@
-# GRFS PvP AI Bots (`v0.37.0-alpha`)
+# GRFS PvP AI Bots (`v0.38.0-alpha`)
 
 > **⚠️ ALPHA / DEVELOPER PREVIEW — HOST-ONLY BOT ENGINE FOR GRFS PC v1.8 DX11**
 >
-> **Tested on both 2-PC Multiplayer (`Win` host + `Mac/CrossOver` client) and automated headless multi-map / DLC regression (`Pipeline`, `Riot`, etc.). Still under active development; expect edge-case quirks on untested modes or >2-PC sessions.**
+> **Tested on both 2-PC Multiplayer (`Win` host + `Mac/CrossOver` client) and automated headless multi-map / DLC regression (`Pipeline`, `Riot`, `Skyline`, `Palace`). Still under active development; expect edge-case quirks on untested modes or >2-PC sessions.**
 > **If you are a developer or AI coding agent taking over or building on this project, read the structured [`docs/DEVELOPER_HANDOFF.md`](docs/DEVELOPER_HANDOFF.md), [`docs/AI_SELFTEST.md`](docs/AI_SELFTEST.md), and [`AGENTS.md`](AGENTS.md) first.**
 
 Host-side in-process PvP (`Adversarial`) AI Bots ASI plugin (`GRFS_PvpBots.asi`) + reverse-engineering knowledge base for **Tom Clancy's Ghost Recon: Future Soldier** on **PC v1.8 (`Future Soldier DX11.exe`)**.
@@ -25,21 +25,26 @@ Host-side in-process PvP (`Adversarial`) AI Bots ASI plugin (`GRFS_PvpBots.asi`)
 
 Two separate pre-built ZIP packages are provided on the [**Releases**](../../releases) page depending on which multiplayer patch you run:
 
-1. **Minimal Package for `JDevWebb/cross-com-enhanced`** (`GRFS-PvP-Bots-v0.37.0-Minimal-For-CrossComEnhanced.zip`)
+1. **Minimal Package for `JDevWebb/cross-com-enhanced`** (`GRFS-PvP-Bots-v0.38.0-Minimal-For-CrossComEnhanced.zip`)
    - Contains **only** the minimal loader & bot plugin (`winmm.dll` + `plugins/GRFS_PvpBots.asi` + `plugins/GRFS_PvpBots.ini`).
    - Does **not** include `FutureSoldierFix.asi` or any extra display/unlock/gyro tweaks from the all-in-one patch.
-2. **Mod Pack for `JJJJoey1996-bot/Ghost-Recon-Future-Soldier-Multiplayer-Fix`** (`GRFS-PvP-Bots-v0.37.0-ModPack-For-MultiplayerFix.zip`)
+2. **Mod Pack for `JJJJoey1996-bot/Ghost-Recon-Future-Soldier-Multiplayer-Fix`** (`GRFS-PvP-Bots-v0.38.0-ModPack-For-MultiplayerFix.zip`)
    - Contains **only** `plugins/GRFS_PvpBots.asi` + `plugins/GRFS_PvpBots.ini`.
    - Drops cleanly into `plugins\` alongside `FutureSoldierFix.asi` with zero file conflicts (`F8` menu never collides with `F5`).
 
 ---
 
-## ✨ What's New in `v0.37.0-alpha`
-- **V10 Anti-Camp AI (`[BotAI] AiPolicy = 10` Default):** Tracks disadvantaged-team death zones (`35s` hot-spawn cooldowns, `45s` death-centroid repulsion), redirects from camped primary spawns to safe (`>= 30m`) **Secondary Deployment Locations**, and coordinates **`5.5s` Counter-Wave Rallies** so losing squads flank together.
-- **Optional Secondary Deployment Locations (Default: Stock Rules + Live `F8` Host Toggle):** Defaults to stock game spawn rules (`[Match] AlwaysEnableSecondarySpawns = false`, `[ Default ]`) to avoid out-of-bounds spawns on certain maps; hosts can toggle **Secondary Spawn Points (Host)** between `[ Default ]` and `[ ON ]` live in the `F8` menu (with immediate mid-match revert and replication to unpatched clients while keeping base no-go zones locked to primary bases).
-- **3A Dynamic Spatial Spread Cone & Attack Token Director:** Aim targets `Spine2` chest center with First-Shot Grace Period, target angular velocity penalty, sustained-fire convergence, cover exposure ratio, global **max-2 Attack Tokens** (`3.0x` suppression cone on extras), class personas (`RIF` / `SCT` / `ENG`), and `50%` `GrenadeFirst` throwable variants.
-- **2-PC Host + Remote Client Sync Verified:** Fixes remote player animation/strafing desync and missing bot heads via `vf[19]`, `vt[+0x94/+0x3EC/+0x408]` wrappers, `kMarkNetVarDirty`, and `PinMatchHostToLobbyHost`.
-- **Zero-Vision-Token AI Self-Test Pipeline:** Headless multi-map & A/B regression scripts (`scripts/run_ai_selftest.ps1`, `scripts/run_ai_map_suite.ps1`) with spatial replay diagnostics (`_replay.json`).
+## ✨ What's New in `v0.38.0-alpha`
+- **V11 Modular AI Brain (`[BotAI] AiPolicy = 11` Default, `GRFS_AiBrain`)** fusing four proven open-source tactical bot architectures into native C++:
+  - **Bot Warfare** (`src/ai/task_stack.*`): Hierarchical goal/task stack (`Engage` / `Cover` / `Objective` / `Flank` / `Retreat` / `Patrol`) with anti-stuck velocity recovery and clean weapon-swap/reload loops.
+  - **YaPB** (`src/nav/danger_grid.*`): Decaying 3D death-danger heatmap + multi-lane egress routing to stop single-lane feeding and break spawn-camping loops.
+  - **SAIN** (`src/perception/threat_memory.*`, `src/ai/tactical_brain.*`): Directional FOV + acoustic threat memory (gunshots, footsteps, ally callouts, close proximity sense), natural rear-flank turn-before-fire reaction, and elevation-aware cover scoring.
+  - **Questing Bots** (`src/ai/objective_director.*`): Squad macro objective & role director (`Objective` / `Assault` / `Support` / `Flank`) so bots decisively interact with objectives when safe instead of pacing idly.
+- **Forensic Combat & Survival Upgrades:**
+  - Fixed DBNO (`HP <= 3`) low aim height & precision finishing (median `0.27s` finish time in live matches).
+  - Survival-weighted `9.5m` CQB-vs-Cover doctrine: eliminated unarmed open-ground sprint-lock, blocked open-ground suicide grenade pulls, added proactive `CoverAdsFire` damage tuck-back (`hp < 72`) and open-ground evasive strafing, and tightened horizontal spray & elevation-aware aiming.
+- **Stock-Rules Secondary & Squad Counter-Attack Spawns:** `AlwaysEnableSecondarySpawns = false` by default (toggable live in `F8`), with map-bounds validation (preventing out-of-bounds spawns on DLC maps) and natural counter-flank spawn weighting.
+- **Multi-DLC Self-Test Verified & Match Replay Recorder:** Verified across `Pipeline` + DLC maps `Riot`, `Skyline`, and `Palace` (0 SEH, 0 stuck, 0 fire-stall) alongside optional `[MatchRecorder]` human+bot combat forensic logging and dev hot-reload (`GRFS_AiBrain.dll`).
 
 ---
 
@@ -72,13 +77,13 @@ Before running or developing on top of this plugin, pay close attention to the f
 ## Installation & Quick Usage
 
 ### Option A: Minimal Setup on `JDevWebb/cross-com-enhanced`
-1. Download `GRFS-PvP-Bots-v0.37.0-Minimal-For-CrossComEnhanced.zip` from [**Releases**](../../releases).
+1. Download `GRFS-PvP-Bots-v0.38.0-Minimal-For-CrossComEnhanced.zip` from [**Releases**](../../releases).
 2. Extract into your *Tom Clancy's Ghost Recon: Future Soldier* root folder (where `Future Soldier DX11.exe` lives), placing `winmm.dll` in the root and `GRFS_PvpBots.asi` + `GRFS_PvpBots.ini` inside `plugins\`.
    - *(If your setup already uses another Ultimate ASI Loader DLL such as `dinput8.dll` or `winmm.dll`, you only need `plugins\GRFS_PvpBots.asi` and `plugins\GRFS_PvpBots.ini`.)*
 3. Launch **`Future Soldier DX11.exe`**.
 
 ### Option B: Mod Pack Setup on `JJJJoey1996-bot/Ghost-Recon-Future-Soldier-Multiplayer-Fix`
-1. Download `GRFS-PvP-Bots-v0.37.0-ModPack-For-MultiplayerFix.zip` from [**Releases**](../../releases).
+1. Download `GRFS-PvP-Bots-v0.38.0-ModPack-For-MultiplayerFix.zip` from [**Releases**](../../releases).
 2. Extract into your game root folder (`plugins\GRFS_PvpBots.asi` and `plugins\GRFS_PvpBots.ini` will be added next to `FutureSoldierFix.asi`).
 3. Launch **`Future Soldier DX11.exe`**.
 
