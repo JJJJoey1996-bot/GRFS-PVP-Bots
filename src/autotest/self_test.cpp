@@ -67,6 +67,9 @@ struct BotMotionTracker {
     uint32_t    lastSbKills = 0;
     uint32_t    lastSbDeaths = 0;
     uint32_t    lastSbScore = 0;
+    uint32_t    windowBaseSbKills = 0;
+    uint32_t    windowBaseSbDeaths = 0;
+    uint32_t    windowBaseSbScore = 0;
     bool        sbInitialized = false;
     FirePosture lastFirePosture = FirePosture::Unknown;
     ULONGLONG   lastFireMs = 0;
@@ -90,6 +93,36 @@ struct BotMotionTracker {
     uint32_t    deathsInOpen = 0;
     double      coverCombatSec = 0.0;
     double      openCombatSec = 0.0;
+    double      outOfCombatMoveSec = 0.0;
+    double      outOfCombatCoverHoldSec = 0.0;
+    uint32_t    aimlessPacingEvents = 0;
+    ULONGLONG   lastPacingCheckMs = 0;
+    // 5-Dimension Behavioral Self-Audit fields (windowed)
+    double      offObjOutOfCombatSec = 0.0;
+    double      offObjStraySec = 0.0;
+    float       lastObjDistSample = -1.0f;
+    ULONGLONG   lastObjProgressMs = 0ull;
+    ULONGLONG   spawnAuditGraceUntilMs = 0ull;
+    double      multiEnemySec = 0.0;
+    double      multiEnemyBadPosSec = 0.0;
+    double      betterTargetStreakSec = 0.0;
+    double      ignoredBetterTargetSec = 0.0;
+    uint32_t    ignoredBetterTargetEvents = 0u;
+    ULONGLONG   lastIgnoredTargetEvMs = 0ull;
+    double      safeRotateSec = 0.0;
+    double      safeRotateSprintSec = 0.0;
+    // Dims 6-8: Fire-Stall / Weapon Closed-Loop / Visual Aim-Bullet Alignment (windowed)
+    double      visibleNoFireStreakSec = 0.0;
+    double      fireStallSec = 0.0;
+    uint32_t    fireStallEvents = 0u;
+    ULONGLONG   lastFireStallEvMs = 0ull;
+    uint32_t    fireStallReasonCounts[8]{};
+    uint32_t    emptyDeadEndEvents = 0u;
+    ULONGLONG   lastEmptyDeadEndMs = 0ull;
+    uint32_t    aimAuditShots = 0u;
+    uint32_t    aimMismatchEvents = 0u;
+    double      maxAimYawErrDeg = 0.0;
+    double      maxAimPitchErrDeg = 0.0;
     double      totalAliveSec = 0.0;
     double      totalCoverSec = 0.0;
     double      sumKillDistM = 0.0;
@@ -241,11 +274,21 @@ std::wstring           g_reportPath;
 std::wstring           g_liveStatePath;
 std::wstring           g_keyCmdPath;
 std::wstring           g_shotCmdPath;
+std::wstring           g_liveCmdPath;
 uintptr_t              g_exeBase = 0;
 
 ULONGLONG              g_initMs = 0;
 std::atomic<ULONGLONG> g_matchStartMs{ 0 };
+std::atomic<ULONGLONG> g_windowStartMs{ 0 };
 std::atomic<ULONGLONG> g_lastMainTickMs{ 0 };
+std::atomic<bool>      g_sandboxMode{ false };
+std::atomic<bool>      g_keepMatchAlive{ false };
+std::atomic<uint32_t>  g_livePolicyT1{ 11u };
+std::atomic<uint32_t>  g_livePolicyT2{ 11u };
+std::atomic<bool>      g_brainReloadReq{ false };
+std::atomic<uint32_t>  g_brainReloadCount{ 0u };
+std::atomic<bool>      g_brainExternalDll{ false };
+uint32_t               g_lastLiveCmdSeq = 0;
 std::atomic<uintptr_t> g_aiBase{ 0 };
 std::atomic<uint32_t>  g_rulesMgr{ 0 };
 std::atomic<uint32_t>  g_matchState{ 0 };
@@ -297,6 +340,13 @@ std::atomic<uint32_t>  g_escortSamplesCnt{ 0u };
 std::atomic<uint32_t>  g_antiCampRedirects{ 0u };
 std::atomic<uint32_t>  g_counterPushTargets{ 0u };
 std::atomic<uint32_t>  g_rallyWaveSpawns{ 0u };
+std::atomic<uint32_t>  g_v11OverwatchHolds{ 0u };
+std::atomic<uint32_t>  g_v11AudioSearches{ 0u };
+std::atomic<uint32_t>  g_v11CqbFlankSwitches{ 0u };
+std::atomic<uint32_t>  g_v11MacroGoalsReached{ 0u };
+std::atomic<uint32_t>  g_proactiveReloads{ 0u };
+std::atomic<uint32_t>  g_swapPriToSec{ 0u };
+std::atomic<uint32_t>  g_swapSecToPri{ 0u };
 
 struct TeamSpawnMetrics {
     uint32_t primarySpawns = 0u;
@@ -309,6 +359,9 @@ struct TeamSpawnMetrics {
     uint32_t counterPushDeaths = 0u;
 };
 TeamSpawnMetrics       g_teamSpawnStats[3]{};
+double                 g_teamSafeObjOppSec[3]{};
+double                 g_teamSafeObjActiveSec[3]{};
+double                 g_teamSafeObjNeglectedSec[3]{};
 std::vector<std::array<float, 3>> g_teamDeathCoords[3]{};
 constexpr size_t       kMaxDeathCoordsPerTeam = 512u;
 
@@ -762,6 +815,156 @@ void PollKeyCommandFile(ULONGLONG nowMs) noexcept {
     Core::Logger::Flush();
 }
 
+void ResetBotWindow(BotMotionTracker& b) noexcept;
+
+void ResetRollingWindowMetrics(ULONGLONG nowMs) noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_dataMu);
+        for (size_t i = 0; i < kMaxBots; ++i) {
+            BotMotionTracker& b = g_bots[i];
+            b.shotsFired = 0;
+            b.deaths = 0;
+            b.respawns = 0;
+            b.objInteractions = 0;
+            b.spinCount = 0;
+            b.stuckCount = 0;
+            b.consecSpinHits = 0;
+            b.windowBaseSbKills = b.lastSbKills;
+            b.windowBaseSbDeaths = b.lastSbDeaths;
+            b.windowBaseSbScore = b.lastSbScore;
+            b.shotsCoverAds = 0;
+            b.shotsCoverBlind = 0;
+            b.shotsOpenStanding = 0;
+            b.shotsOpenMoving = 0;
+            b.throwsCount = 0;
+            b.killsCoverAds = 0;
+            b.killsCoverBlind = 0;
+            b.killsOpenStanding = 0;
+            b.killsOpenMoving = 0;
+            b.killsThrowable = 0;
+            b.killsOnLocalPlayer = 0;
+            b.deathsInCover = 0;
+            b.deathsInOpen = 0;
+            b.coverCombatSec = 0.0;
+            b.openCombatSec = 0.0;
+            b.outOfCombatMoveSec = 0.0;
+            b.outOfCombatCoverHoldSec = 0.0;
+            b.aimlessPacingEvents = 0;
+            b.lastPacingCheckMs = 0;
+            b.offObjOutOfCombatSec = 0.0;
+            b.offObjStraySec = 0.0;
+            b.lastObjDistSample = -1.0f;
+            b.lastObjProgressMs = 0ull;
+            b.spawnAuditGraceUntilMs = nowMs + 8000ull;
+            b.multiEnemySec = 0.0;
+            b.multiEnemyBadPosSec = 0.0;
+            b.betterTargetStreakSec = 0.0;
+            b.ignoredBetterTargetSec = 0.0;
+            b.ignoredBetterTargetEvents = 0u;
+            b.lastIgnoredTargetEvMs = 0ull;
+            b.safeRotateSec = 0.0;
+            b.safeRotateSprintSec = 0.0;
+            b.visibleNoFireStreakSec = 0.0;
+            b.fireStallSec = 0.0;
+            b.fireStallEvents = 0u;
+            b.lastFireStallEvMs = 0ull;
+            std::memset(b.fireStallReasonCounts, 0, sizeof(b.fireStallReasonCounts));
+            b.emptyDeadEndEvents = 0u;
+            b.lastEmptyDeadEndMs = 0ull;
+            b.aimAuditShots = 0u;
+            b.aimMismatchEvents = 0u;
+            b.maxAimYawErrDeg = 0.0;
+            b.maxAimPitchErrDeg = 0.0;
+            b.totalAliveSec = 0.0;
+            b.totalCoverSec = 0.0;
+            b.sumKillDistM = 0.0;
+            b.killDistSamples = 0;
+            b.livesSpawned = 0;
+            b.variantLives = 0;
+            b.throwsVariant = 0;
+            b.throwsNormal = 0;
+            ResetBotWindow(b);
+        }
+        g_anomalies.clear();
+        std::memset(g_teamSpawnStats, 0, sizeof(g_teamSpawnStats));
+        std::memset(g_teamSafeObjOppSec, 0, sizeof(g_teamSafeObjOppSec));
+        std::memset(g_teamSafeObjActiveSec, 0, sizeof(g_teamSafeObjActiveSec));
+        std::memset(g_teamSafeObjNeglectedSec, 0, sizeof(g_teamSafeObjNeglectedSec));
+    }
+    g_v11OverwatchHolds.store(0u, std::memory_order_release);
+    g_v11AudioSearches.store(0u, std::memory_order_release);
+    g_v11CqbFlankSwitches.store(0u, std::memory_order_release);
+    g_v11MacroGoalsReached.store(0u, std::memory_order_release);
+    g_proactiveReloads.store(0u, std::memory_order_release);
+    g_swapPriToSec.store(0u, std::memory_order_release);
+    g_swapSecToPri.store(0u, std::memory_order_release);
+    g_windowStartMs.store(nowMs, std::memory_order_release);
+    Core::Logger::Log("AUTOTEST", "LIVE_CMD RESET_WINDOW applied at tMatch=%.1fs",
+                      (g_matchStartMs.load(std::memory_order_relaxed) > 0 && nowMs >= g_matchStartMs.load(std::memory_order_relaxed))
+                          ? static_cast<double>(nowMs - g_matchStartMs.load(std::memory_order_relaxed)) * 0.001
+                          : 0.0);
+    Core::Logger::Flush();
+}
+
+void WriteFinalReportInternal(ULONGLONG nowMs) noexcept;
+void WriteLiveStateSnapshot(ULONGLONG nowMs) noexcept;
+
+void PollLiveCommandFile(ULONGLONG nowMs) noexcept {
+    if (g_liveCmdPath.empty()) return;
+    HANDLE h = CreateFileW(g_liveCmdPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    char buf[256]{};
+    DWORD nRead = 0;
+    const BOOL ok = ReadFile(h, buf, sizeof(buf) - 1u, &nRead, nullptr);
+    CloseHandle(h);
+    if (!ok || nRead == 0) return;
+    buf[nRead] = '\0';
+
+    char* end1 = nullptr;
+    unsigned long seq = std::strtoul(buf, &end1, 0);
+    if (end1 == buf || seq == 0 || seq <= g_lastLiveCmdSeq) return;
+    while (*end1 == ',' || *end1 == ' ' || *end1 == '\t') ++end1;
+
+    char cmd[64]{};
+    uint32_t arg1 = 0u, arg2 = 0u;
+    int scanned = std::sscanf(end1, "%63s %u %u", cmd, &arg1, &arg2);
+    if (scanned < 1) return;
+
+    g_lastLiveCmdSeq = static_cast<uint32_t>(seq);
+    if (std::strcmp(cmd, "RELOAD_BRAIN") == 0) {
+        g_brainReloadReq.store(true, std::memory_order_release);
+        Core::Logger::Log("AUTOTEST", "LIVE_CMD seq=%lu RELOAD_BRAIN queued", seq);
+        Core::Logger::Flush();
+    } else if (std::strcmp(cmd, "RESET_WINDOW") == 0) {
+        ResetRollingWindowMetrics(nowMs);
+    } else if (std::strcmp(cmd, "SET_POLICIES") == 0 && scanned >= 3) {
+        const uint32_t p1 = std::min<uint32_t>(arg1, 11u);
+        const uint32_t p2 = std::min<uint32_t>(arg2, 11u);
+        g_livePolicyT1.store(p1, std::memory_order_release);
+        g_livePolicyT2.store(p2, std::memory_order_release);
+        Core::Logger::Log("AUTOTEST", "LIVE_CMD seq=%lu SET_POLICIES T1=P%u T2=P%u", seq, p1, p2);
+        Core::Logger::Flush();
+    } else if (std::strcmp(cmd, "DUMP_REPORT") == 0) {
+        WriteFinalReportInternal(nowMs);
+        Core::Logger::Log("AUTOTEST", "LIVE_CMD seq=%lu DUMP_REPORT written", seq);
+        Core::Logger::Flush();
+    } else if (std::strcmp(cmd, "KEEP_MATCH_ALIVE") == 0) {
+        const bool enable = (scanned >= 2) ? (arg1 != 0u) : true;
+        g_keepMatchAlive.store(enable, std::memory_order_release);
+        Core::Logger::Log("AUTOTEST", "LIVE_CMD seq=%lu KEEP_MATCH_ALIVE=%d", seq, enable ? 1 : 0);
+        Core::Logger::Flush();
+    } else if (std::strcmp(cmd, "EXIT") == 0) {
+        Core::Logger::Log("AUTOTEST", "LIVE_CMD seq=%lu EXIT requested", seq);
+        Core::Logger::Flush();
+        g_finished.store(true, std::memory_order_release);
+        WriteFinalReportInternal(nowMs);
+        WriteLiveStateSnapshot(nowMs);
+        g_exitRequested.store(true, std::memory_order_release);
+    }
+}
+
 void PollShotCommandFile() noexcept {
     if (g_shotCmdPath.empty()) return;
     HANDLE h = CreateFileW(g_shotCmdPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1067,23 +1270,64 @@ void WriteLiveStateSnapshot(ULONGLONG nowMs) noexcept {
     uint32_t spinTotal = 0;
     uint32_t stuckTotal = 0;
     uint32_t seenBots = 0;
+    uint32_t t1K = 0, t1D = 0, t2K = 0, t2D = 0;
+    uint32_t t1Pac = 0, t2Pac = 0;
+    double t1Hold = 0.0, t2Hold = 0.0;
+    double t1OocSec = 0.0, t1StraySec = 0.0, t2OocSec = 0.0, t2StraySec = 0.0;
+    double t1MultiSec = 0.0, t1MultiBad = 0.0, t2MultiSec = 0.0, t2MultiBad = 0.0;
+    uint32_t t1IgnTgt = 0u, t2IgnTgt = 0u;
+    double t1RotSec = 0.0, t1SprintSec = 0.0, t2RotSec = 0.0, t2SprintSec = 0.0;
+    double t1ObjOpp = 0.0, t1ObjAct = 0.0, t2ObjOpp = 0.0, t2ObjAct = 0.0;
+    uint32_t t1Stall = 0u, t2Stall = 0u, t1Dry = 0u, t2Dry = 0u, t1AimMis = 0u, t2AimMis = 0u;
+    double maxPitchErr = 0.0;
     {
         std::lock_guard<std::mutex> lock(g_dataMu);
         for (size_t i = 0; i < kMaxBots; ++i) {
-            if (!g_bots[i].seen) continue;
+            const auto& b = g_bots[i];
+            if (!b.seen) continue;
             ++seenBots;
-            if (g_bots[i].everArmed) ++armedBots;
-            spinTotal += g_bots[i].spinCount;
-            stuckTotal += g_bots[i].stuckCount;
+            if (b.everArmed) ++armedBots;
+            spinTotal += b.spinCount;
+            stuckTotal += b.stuckCount;
+            if (b.maxAimPitchErrDeg > maxPitchErr) maxPitchErr = b.maxAimPitchErrDeg;
+            const uint32_t wk = (b.lastSbKills >= b.windowBaseSbKills) ? (b.lastSbKills - b.windowBaseSbKills) : b.lastSbKills;
+            const uint32_t wd = (b.lastSbDeaths >= b.windowBaseSbDeaths) ? (b.lastSbDeaths - b.windowBaseSbDeaths) : b.lastSbDeaths;
+            if (b.team == 1u) {
+                t1K += wk; t1D += wd; t1Hold += b.outOfCombatCoverHoldSec; t1Pac += b.aimlessPacingEvents;
+                t1OocSec += b.offObjOutOfCombatSec; t1StraySec += b.offObjStraySec;
+                t1MultiSec += b.multiEnemySec; t1MultiBad += b.multiEnemyBadPosSec;
+                t1IgnTgt += b.ignoredBetterTargetEvents;
+                t1RotSec += b.safeRotateSec; t1SprintSec += b.safeRotateSprintSec;
+                t1Stall += b.fireStallEvents; t1Dry += b.emptyDeadEndEvents; t1AimMis += b.aimMismatchEvents;
+            } else if (b.team == 2u) {
+                t2K += wk; t2D += wd; t2Hold += b.outOfCombatCoverHoldSec; t2Pac += b.aimlessPacingEvents;
+                t2OocSec += b.offObjOutOfCombatSec; t2StraySec += b.offObjStraySec;
+                t2MultiSec += b.multiEnemySec; t2MultiBad += b.multiEnemyBadPosSec;
+                t2IgnTgt += b.ignoredBetterTargetEvents;
+                t2RotSec += b.safeRotateSec; t2SprintSec += b.safeRotateSprintSec;
+                t2Stall += b.fireStallEvents; t2Dry += b.emptyDeadEndEvents; t2AimMis += b.aimMismatchEvents;
+            }
         }
+        t1ObjOpp = g_teamSafeObjOppSec[1]; t1ObjAct = g_teamSafeObjActiveSec[1];
+        t2ObjOpp = g_teamSafeObjOppSec[2]; t2ObjAct = g_teamSafeObjActiveSec[2];
     }
+    const double t1StrayR = (t1OocSec > 1e-3) ? (t1StraySec / t1OocSec) : 0.0;
+    const double t2StrayR = (t2OocSec > 1e-3) ? (t2StraySec / t2OocSec) : 0.0;
+    const double t1MultiR = (t1MultiSec > 1e-3) ? (t1MultiBad / t1MultiSec) : 0.0;
+    const double t2MultiR = (t2MultiSec > 1e-3) ? (t2MultiBad / t2MultiSec) : 0.0;
+    const double t1SprR   = (t1RotSec > 1e-3) ? (t1SprintSec / t1RotSec) : 1.0;
+    const double t2SprR   = (t2RotSec > 1e-3) ? (t2SprintSec / t2RotSec) : 1.0;
+    const double t1ObjR   = (t1ObjOpp > 1e-3) ? (t1ObjAct / t1ObjOpp) : 1.0;
+    const double t2ObjR   = (t2ObjOpp > 1e-3) ? (t2ObjAct / t2ObjOpp) : 1.0;
 
     const ULONGLONG mStart = g_matchStartMs.load(std::memory_order_acquire);
+    const ULONGLONG wStart = g_windowStartMs.load(std::memory_order_acquire);
     const double initSec = (nowMs >= g_initMs) ? static_cast<double>(nowMs - g_initMs) * 0.001 : 0.0;
     const double matchSec = (mStart > 0 && nowMs >= mStart) ? static_cast<double>(nowMs - mStart) * 0.001 : 0.0;
+    const double winSec = (wStart > 0 && nowMs >= wStart) ? static_cast<double>(nowMs - wStart) * 0.001 : matchSec;
     const HWND hwnd = g_hwnd.load(std::memory_order_relaxed);
 
-    char json[1280]{};
+    char json[4096]{};
     std::snprintf(
         json, sizeof(json),
         "{\n"
@@ -1103,6 +1347,42 @@ void WriteLiveStateSnapshot(ULONGLONG nowMs) noexcept {
         "  \"armedBots\": %u,\n"
         "  \"elapsedInitSec\": %.2f,\n"
         "  \"elapsedMatchSec\": %.2f,\n"
+        "  \"windowSec\": %.2f,\n"
+        "  \"sandboxMode\": %s,\n"
+        "  \"brainReloadCount\": %u,\n"
+        "  \"brainExternalDll\": %s,\n"
+        "  \"lastLiveCmdSeq\": %u,\n"
+        "  \"t1Policy\": %u,\n"
+        "  \"t2Policy\": %u,\n"
+        "  \"t1Kills\": %u,\n"
+        "  \"t1Deaths\": %u,\n"
+        "  \"t2Kills\": %u,\n"
+        "  \"t2Deaths\": %u,\n"
+        "  \"t1OocHoldSec\": %.1f,\n"
+        "  \"t2OocHoldSec\": %.1f,\n"
+        "  \"t1Pacing\": %u,\n"
+        "  \"t2Pacing\": %u,\n"
+        "  \"t1Stray\": %.4f,\n"
+        "  \"t2Stray\": %.4f,\n"
+        "  \"t1MultiBad\": %.4f,\n"
+        "  \"t2MultiBad\": %.4f,\n"
+        "  \"t1IgnTgt\": %u,\n"
+        "  \"t2IgnTgt\": %u,\n"
+        "  \"t1Sprint\": %.4f,\n"
+        "  \"t2Sprint\": %.4f,\n"
+        "  \"t1ObjConv\": %.4f,\n"
+        "  \"t2ObjConv\": %.4f,\n"
+        "  \"t1Stall\": %u,\n"
+        "  \"t2Stall\": %u,\n"
+        "  \"t1Dry\": %u,\n"
+        "  \"t2Dry\": %u,\n"
+        "  \"t1AimMis\": %u,\n"
+        "  \"t2AimMis\": %u,\n"
+        "  \"maxPitchErr\": %.2f,\n"
+        "  \"v11OverwatchHolds\": %u,\n"
+        "  \"v11AudioSearches\": %u,\n"
+        "  \"v11CqbFlankSwitches\": %u,\n"
+        "  \"v11MacroGoals\": %u,\n"
         "  \"spinLoopCount\": %u,\n"
         "  \"stuckMoveCount\": %u,\n"
         "  \"sehExceptionCount\": %u,\n"
@@ -1129,6 +1409,29 @@ void WriteLiveStateSnapshot(ULONGLONG nowMs) noexcept {
         armedBots,
         initSec,
         matchSec,
+        winSec,
+        g_sandboxMode.load(std::memory_order_relaxed) ? "true" : "false",
+        g_brainReloadCount.load(std::memory_order_relaxed),
+        g_brainExternalDll.load(std::memory_order_relaxed) ? "true" : "false",
+        g_lastLiveCmdSeq,
+        g_livePolicyT1.load(std::memory_order_relaxed),
+        g_livePolicyT2.load(std::memory_order_relaxed),
+        t1K, t1D, t2K, t2D,
+        t1Hold, t2Hold,
+        t1Pac, t2Pac,
+        t1StrayR, t2StrayR,
+        t1MultiR, t2MultiR,
+        t1IgnTgt, t2IgnTgt,
+        t1SprR, t2SprR,
+        t1ObjR, t2ObjR,
+        t1Stall, t2Stall,
+        t1Dry, t2Dry,
+        t1AimMis, t2AimMis,
+        maxPitchErr,
+        g_v11OverwatchHolds.load(std::memory_order_relaxed),
+        g_v11AudioSearches.load(std::memory_order_relaxed),
+        g_v11CqbFlankSwitches.load(std::memory_order_relaxed),
+        g_v11MacroGoalsReached.load(std::memory_order_relaxed),
         spinTotal,
         stuckTotal,
         g_sehCount.load(std::memory_order_relaxed),
@@ -1172,6 +1475,9 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
     double objWinSecCopy = 0.0;
     uintptr_t compObjCopy = 0u;
     TeamSpawnMetrics spawnStatsCopy[3]{};
+    double safeObjOppCopy[3]{};
+    double safeObjActCopy[3]{};
+    double safeObjNegCopy[3]{};
     std::vector<std::array<float, 3>> deathCoordsCopy[3]{};
     {
         std::lock_guard<std::mutex> lock(g_dataMu);
@@ -1194,6 +1500,9 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
         objWinSecCopy = g_objWinSec;
         compObjCopy = g_completedObjEnt;
         std::memcpy(spawnStatsCopy, g_teamSpawnStats, sizeof(spawnStatsCopy));
+        std::memcpy(safeObjOppCopy, g_teamSafeObjOppSec, sizeof(safeObjOppCopy));
+        std::memcpy(safeObjActCopy, g_teamSafeObjActiveSec, sizeof(safeObjActCopy));
+        std::memcpy(safeObjNegCopy, g_teamSafeObjNeglectedSec, sizeof(safeObjNegCopy));
         deathCoordsCopy[1] = g_teamDeathCoords[1];
         deathCoordsCopy[2] = g_teamDeathCoords[2];
     }
@@ -1282,9 +1591,10 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
         uint32_t cAdsK = 0, cBlindK = 0, oStandK = 0, oMoveK = 0, thrK = 0, localK = 0;
         uint32_t cAdsS = 0, cBlindS = 0, oStandS = 0, oMoveS = 0, thrCnt = 0;
         uint32_t dCov = 0, dOpen = 0;
-        uint32_t spLoops = 0, stMoves = 0;
+        uint32_t spLoops = 0, stMoves = 0, pacingEv = 0;
         uint32_t livesSp = 0, varLives = 0, thrVar = 0, thrNorm = 0;
         double covCombSec = 0.0, openCombSec = 0.0, aliveSec = 0.0, covSec = 0.0;
+        double oocMoveSec = 0.0, oocCovHoldSec = 0.0;
         double killDistSum = 0.0;
         uint32_t killDistN = 0;
 
@@ -1295,9 +1605,9 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             ++botCnt;
             if (policyFound < 0) policyFound = static_cast<int32_t>(b.policyId);
             else if (policyFound != static_cast<int32_t>(b.policyId)) mixedPolicy = true;
-            sbKills += b.lastSbKills;
-            sbDeaths += b.lastSbDeaths;
-            sbScore += b.lastSbScore;
+            sbKills += (b.lastSbKills >= b.windowBaseSbKills) ? (b.lastSbKills - b.windowBaseSbKills) : b.lastSbKills;
+            sbDeaths += (b.lastSbDeaths >= b.windowBaseSbDeaths) ? (b.lastSbDeaths - b.windowBaseSbDeaths) : b.lastSbDeaths;
+            sbScore += (b.lastSbScore >= b.windowBaseSbScore) ? (b.lastSbScore - b.windowBaseSbScore) : b.lastSbScore;
             cAdsK += b.killsCoverAds;
             cBlindK += b.killsCoverBlind;
             oStandK += b.killsOpenStanding;
@@ -1313,12 +1623,15 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             dOpen += b.deathsInOpen;
             spLoops += b.spinCount;
             stMoves += b.stuckCount;
+            pacingEv += b.aimlessPacingEvents;
             livesSp += b.livesSpawned;
             varLives += b.variantLives;
             thrVar += b.throwsVariant;
             thrNorm += b.throwsNormal;
             covCombSec += b.coverCombatSec;
             openCombSec += b.openCombatSec;
+            oocMoveSec += b.outOfCombatMoveSec;
+            oocCovHoldSec += b.outOfCombatCoverHoldSec;
             aliveSec += b.totalAliveSec;
             covSec += b.totalCoverSec;
             killDistSum += b.sumKillDistM;
@@ -1326,8 +1639,8 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
         }
         if (filterTeam == 0u) {
             policyFound = mixedPolicy ? -1 : policyFound;
-        } else if (policyFound < 0) {
-            policyFound = static_cast<int32_t>((filterTeam == 1u) ? g_cfg.autoTestTeam1Policy : g_cfg.autoTestTeam2Policy);
+        } else if (filterTeam < 0 || policyFound < 0) {
+            policyFound = static_cast<int32_t>((filterTeam == 1u) ? g_livePolicyT1.load(std::memory_order_relaxed) : g_livePolicyT2.load(std::memory_order_relaxed));
         }
         const uint32_t coverGunK = cAdsK + cBlindK;
         const uint32_t openGunK = oStandK + oMoveK;
@@ -1382,6 +1695,9 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             "      \"openDeathShare\": %.4f,\n"
             "      \"coverTimeShare\": %.4f,\n"
             "      \"coverCombatShare\": %.4f,\n"
+            "      \"outOfCombatMoveSec\": %.1f,\n"
+            "      \"outOfCombatCoverHoldSec\": %.1f,\n"
+            "      \"aimlessPacingEvents\": %u,\n"
             "      \"avgKillDistM\": %.2f,\n"
             "      \"spinLoops\": %u,\n"
             "      \"stuckMoves\": %u\n"
@@ -1391,7 +1707,8 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             coverKillShare, coverToOpenRatio,
             cAdsS, cBlindS, oStandS, oMoveS, thrCnt, thrVar, thrNorm, livesSp, varLives,
             covKPer100, openKPer100,
-            dCov, dOpen, openDeathShare, coverTimeShare, coverCombatShare, avgKillDist,
+            dCov, dOpen, openDeathShare, coverTimeShare, coverCombatShare,
+            oocMoveSec, oocCovHoldSec, pacingEv, avgKillDist,
             spLoops, stMoves,
             addComma ? "," : "");
         out += block;
@@ -1443,6 +1760,140 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
     appendCombatAgg("team2", 2u, false);
     out += "  },\n";
 
+    auto appendBehaviorAudit = [&](const char* keyName, uint32_t teamFilter, bool addComma) {
+        int policyFound = -1;
+        uint32_t botCnt = 0u;
+        double auditOocSec = 0.0, straySec = 0.0;
+        double multiSec = 0.0, multiBadSec = 0.0;
+        double ignTgtSec = 0.0;
+        uint32_t ignTgtEv = 0u;
+        double rotSec = 0.0, rotSprintSec = 0.0;
+        double fireStallSec = 0.0;
+        uint32_t fireStallEv = 0u, fireReason[8]{};
+        uint32_t emptyDryEv = 0u, aimShots = 0u, aimMisEv = 0u;
+        double maxYawErr = 0.0, maxPitchErr = 0.0;
+        for (size_t i = 0; i < kMaxBots; ++i) {
+            const auto& b = botsCopy[i];
+            if (!b.seen) continue;
+            if (teamFilter != 0u && b.team != teamFilter) continue;
+            ++botCnt;
+            if (policyFound < 0) policyFound = static_cast<int>(b.policyId);
+            else if (policyFound != static_cast<int>(b.policyId)) policyFound = -1;
+            auditOocSec += b.offObjOutOfCombatSec;
+            straySec += b.offObjStraySec;
+            multiSec += b.multiEnemySec;
+            multiBadSec += b.multiEnemyBadPosSec;
+            ignTgtSec += b.ignoredBetterTargetSec;
+            ignTgtEv += b.ignoredBetterTargetEvents;
+            rotSec += b.safeRotateSec;
+            rotSprintSec += b.safeRotateSprintSec;
+            fireStallSec += b.fireStallSec;
+            fireStallEv += b.fireStallEvents;
+            for (size_t r = 0; r < 8; ++r) fireReason[r] += b.fireStallReasonCounts[r];
+            emptyDryEv += b.emptyDeadEndEvents;
+            aimShots += b.aimAuditShots;
+            aimMisEv += b.aimMismatchEvents;
+            if (b.maxAimYawErrDeg > maxYawErr) maxYawErr = b.maxAimYawErrDeg;
+            if (b.maxAimPitchErrDeg > maxPitchErr) maxPitchErr = b.maxAimPitchErrDeg;
+        }
+        const double strayShare = (auditOocSec > 1e-3) ? (straySec / auditOocSec) : 0.0;
+        const double multiBadShare = (multiSec > 1e-3) ? (multiBadSec / multiSec) : 0.0;
+        const double sprintRatio = (rotSec > 1e-3) ? (rotSprintSec / rotSec) : 1.0;
+
+        double objOpp = 0.0, objAct = 0.0, objNeg = 0.0;
+        if (teamFilter == 0u) {
+            objOpp = safeObjOppCopy[1] + safeObjOppCopy[2];
+            objAct = safeObjActCopy[1] + safeObjActCopy[2];
+            objNeg = safeObjNegCopy[1] + safeObjNegCopy[2];
+        } else if (teamFilter == 1u || teamFilter == 2u) {
+            objOpp = safeObjOppCopy[teamFilter];
+            objAct = safeObjActCopy[teamFilter];
+            objNeg = safeObjNegCopy[teamFilter];
+        }
+        const double objConvRatio = (objOpp > 1e-3) ? (objAct / objOpp) : 1.0;
+
+        const char* gStray  = (auditOocSec < 2.0) ? "PASS" : ((strayShare <= 0.12) ? "PASS" : ((strayShare <= 0.25) ? "WARN" : "FAIL"));
+        const char* gMulti  = (multiSec < 2.0) ? "PASS" : ((multiBadShare <= 0.40) ? "PASS" : ((multiBadShare <= 0.58) ? "WARN" : "FAIL"));
+        const char* gIgn    = (ignTgtEv <= 2u) ? "PASS" : ((ignTgtEv <= 6u) ? "WARN" : "FAIL");
+        const char* gSpr    = (rotSec < 3.0) ? "PASS" : ((sprintRatio >= 0.70) ? "PASS" : ((sprintRatio >= 0.50) ? "WARN" : "FAIL"));
+        const char* gObj    = (objOpp < 2.0) ? "PASS" : ((objConvRatio >= 0.75) ? "PASS" : ((objConvRatio >= 0.50) ? "WARN" : "FAIL"));
+        const char* gStall  = (fireStallEv <= 2u) ? "PASS" : ((fireStallEv <= 6u) ? "WARN" : "FAIL");
+        const char* gWeapon = (emptyDryEv == 0u) ? "PASS" : "FAIL";
+        const char* gAim    = (aimMisEv == 0u) ? "PASS" : ((aimMisEv <= 5u) ? "WARN" : "FAIL");
+
+        int worstRank = 0;
+        for (const char* g : { gStray, gMulti, gIgn, gSpr, gObj, gStall, gWeapon, gAim }) {
+            if (std::strcmp(g, "FAIL") == 0) worstRank = (std::max)(worstRank, 2);
+            else if (std::strcmp(g, "WARN") == 0) worstRank = (std::max)(worstRank, 1);
+        }
+        const char* worstGrade = (worstRank == 2) ? "FAIL" : ((worstRank == 1) ? "WARN" : "PASS");
+
+        char block[2560]{};
+        std::snprintf(
+            block, sizeof(block),
+            "    \"%s\": {\n"
+            "      \"policy\": %d,\n"
+            "      \"bots\": %u,\n"
+            "      \"worstGrade\": \"%s\",\n"
+            "      \"offObjOutOfCombatSec\": %.1f,\n"
+            "      \"offObjStraySec\": %.1f,\n"
+            "      \"offObjStrayShare\": %.4f,\n"
+            "      \"offObjStrayGrade\": \"%s\",\n"
+            "      \"multiEnemySec\": %.1f,\n"
+            "      \"multiEnemyBadPosSec\": %.1f,\n"
+            "      \"multiEnemyBadPosShare\": %.4f,\n"
+            "      \"multiEnemyPosGrade\": \"%s\",\n"
+            "      \"ignoredBetterTargetSec\": %.1f,\n"
+            "      \"ignoredBetterTargetEvents\": %u,\n"
+            "      \"ignoredBetterTargetGrade\": \"%s\",\n"
+            "      \"safeRotateSec\": %.1f,\n"
+            "      \"safeRotateSprintSec\": %.1f,\n"
+            "      \"safeRotateSprintRatio\": %.4f,\n"
+            "      \"safeRotateSprintGrade\": \"%s\",\n"
+            "      \"safeObjOppSec\": %.1f,\n"
+            "      \"safeObjActiveSec\": %.1f,\n"
+            "      \"safeObjNeglectedSec\": %.1f,\n"
+            "      \"safeObjInteractRatio\": %.4f,\n"
+            "      \"safeObjInteractGrade\": \"%s\",\n"
+            "      \"fireStallSec\": %.1f,\n"
+            "      \"fireStallEvents\": %u,\n"
+            "      \"fireStallGrade\": \"%s\",\n"
+            "      \"fireStallByReason\": [%u, %u, %u, %u, %u, %u, %u, %u],\n"
+            "      \"emptyDeadEndEvents\": %u,\n"
+            "      \"weaponLoopGrade\": \"%s\",\n"
+            "      \"proactiveReloads\": %u,\n"
+            "      \"swapPriToSec\": %u,\n"
+            "      \"swapSecToPri\": %u,\n"
+            "      \"aimAuditShots\": %u,\n"
+            "      \"aimMismatchEvents\": %u,\n"
+            "      \"maxAimYawErrDeg\": %.2f,\n"
+            "      \"maxAimPitchErrDeg\": %.2f,\n"
+            "      \"aimVisualSyncGrade\": \"%s\"\n"
+            "    }%s\n",
+            keyName, policyFound, botCnt, worstGrade,
+            auditOocSec, straySec, strayShare, gStray,
+            multiSec, multiBadSec, multiBadShare, gMulti,
+            ignTgtSec, ignTgtEv, gIgn,
+            rotSec, rotSprintSec, sprintRatio, gSpr,
+            objOpp, objAct, objNeg, objConvRatio, gObj,
+            fireStallSec, fireStallEv, gStall,
+            fireReason[0], fireReason[1], fireReason[2], fireReason[3],
+            fireReason[4], fireReason[5], fireReason[6], fireReason[7],
+            emptyDryEv, gWeapon,
+            g_proactiveReloads.load(std::memory_order_relaxed),
+            g_swapPriToSec.load(std::memory_order_relaxed),
+            g_swapSecToPri.load(std::memory_order_relaxed),
+            aimShots, aimMisEv, maxYawErr, maxPitchErr, gAim,
+            addComma ? "," : "");
+        out += block;
+    };
+
+    out += "  \"behaviorAudit\": {\n";
+    appendBehaviorAudit("overall", 0u, true);
+    appendBehaviorAudit("team1", 1u, true);
+    appendBehaviorAudit("team2", 2u, false);
+    out += "  },\n";
+
     std::snprintf(
         line, sizeof(line),
         "  \"edgeCaseMetrics\": {\n    \"verticalShots\": %u,\n    \"proneShots\": %u\n  },\n",
@@ -1471,7 +1922,11 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             "    \"avgEscortsNearHacker\": %.2f,\n"
             "    \"antiCampRedirects\": %u,\n"
             "    \"counterPushTargets\": %u,\n"
-            "    \"rallyWaveSpawns\": %u\n"
+            "    \"rallyWaveSpawns\": %u,\n"
+            "    \"v11OverwatchHolds\": %u,\n"
+            "    \"v11AudioSearches\": %u,\n"
+            "    \"v11CqbFlankSwitches\": %u,\n"
+            "    \"v11MacroGoalsReached\": %u\n"
             "  },\n",
             g_coverVsCoverKills.load(std::memory_order_relaxed),
             g_flankedCoverKills.load(std::memory_order_relaxed),
@@ -1487,7 +1942,11 @@ void WriteFinalReportInternal(ULONGLONG nowMs) noexcept {
             avgEsc,
             g_antiCampRedirects.load(std::memory_order_relaxed),
             g_counterPushTargets.load(std::memory_order_relaxed),
-            g_rallyWaveSpawns.load(std::memory_order_relaxed));
+            g_rallyWaveSpawns.load(std::memory_order_relaxed),
+            g_v11OverwatchHolds.load(std::memory_order_relaxed),
+            g_v11AudioSearches.load(std::memory_order_relaxed),
+            g_v11CqbFlankSwitches.load(std::memory_order_relaxed),
+            g_v11MacroGoalsReached.load(std::memory_order_relaxed));
         out += line;
     }
 
@@ -1836,6 +2295,7 @@ DWORD WINAPI WatchdogProc(LPVOID) {
         const ULONGLONG nowMs = GetTickCount64();
         PollKeyCommandFile(nowMs);
         PollShotCommandFile();
+        PollLiveCommandFile(nowMs);
 
         if ((tickDiv++ % 10u) != 0u) {
             continue;
@@ -1873,7 +2333,8 @@ DWORD WINAPI WatchdogProc(LPVOID) {
                     if (g_cfg.autoTestExitOnFinish) {
                         g_exitRequested.store(true, std::memory_order_release);
                     }
-                } else if ((nowMs - mStart) >= static_cast<ULONGLONG>(g_cfg.autoTestDurationSec) * 1000ull) {
+                } else if (!g_sandboxMode.load(std::memory_order_relaxed) &&
+                           (nowMs - mStart) >= static_cast<ULONGLONG>(g_cfg.autoTestDurationSec) * 1000ull) {
                     g_finished.store(true, std::memory_order_release);
                     WriteFinalReportInternal(nowMs);
                     Core::Logger::Log("AUTOTEST", "Test duration %us complete -> verdict=%s (%s)",
@@ -1912,6 +2373,27 @@ bool IsNullRenderRequested() noexcept {
            g_nullRenderReq.load(std::memory_order_acquire);
 }
 
+bool IsSandboxKeepAliveActive() noexcept {
+    return g_enabled.load(std::memory_order_acquire) &&
+           g_keepMatchAlive.load(std::memory_order_acquire);
+}
+
+uint8_t GetEffectiveTeamPolicy(uint32_t team, uint8_t fallbackPolicy) noexcept {
+    if (!g_enabled.load(std::memory_order_acquire)) return fallbackPolicy;
+    if (team == 1u) return static_cast<uint8_t>(g_livePolicyT1.load(std::memory_order_relaxed));
+    if (team == 2u) return static_cast<uint8_t>(g_livePolicyT2.load(std::memory_order_relaxed));
+    return fallbackPolicy;
+}
+
+bool ConsumeBrainReloadRequest() noexcept {
+    return g_brainReloadReq.exchange(false, std::memory_order_acq_rel);
+}
+
+void SetBrainReloadStatus(uint32_t reloadCount, bool externalDllLoaded) noexcept {
+    g_brainReloadCount.store(reloadCount, std::memory_order_release);
+    g_brainExternalDll.store(externalDllLoaded, std::memory_order_release);
+}
+
 void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBase) noexcept {
     g_cfg = cfg;
     g_exeBase = exeBase;
@@ -1929,7 +2411,19 @@ void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBa
     g_stallDetected.store(false, std::memory_order_release);
     g_timeoutDetected.store(false, std::memory_order_release);
     g_matchStartMs.store(0, std::memory_order_release);
+    g_windowStartMs.store(0, std::memory_order_release);
     g_lastMainTickMs.store(0, std::memory_order_release);
+    g_sandboxMode.store(cfg.autoTestSandbox, std::memory_order_release);
+    g_keepMatchAlive.store(cfg.autoTestSandbox, std::memory_order_release);
+    g_proactiveReloads.store(0u, std::memory_order_release);
+    g_swapPriToSec.store(0u, std::memory_order_release);
+    g_swapSecToPri.store(0u, std::memory_order_release);
+    g_livePolicyT1.store(cfg.autoTestTeam1Policy, std::memory_order_release);
+    g_livePolicyT2.store(cfg.autoTestTeam2Policy, std::memory_order_release);
+    g_brainReloadReq.store(false, std::memory_order_release);
+    g_brainReloadCount.store(0u, std::memory_order_release);
+    g_brainExternalDll.store(false, std::memory_order_release);
+    g_lastLiveCmdSeq = 0;
     g_inHostedLobby.store(false, std::memory_order_release);
     g_everEnteredLobby.store(false, std::memory_order_release);
     g_lobbyBotsCur.store(0, std::memory_order_release);
@@ -1940,6 +2434,7 @@ void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBa
     g_liveStatePath = ResolveOutputPath(gameRoot, cfg.autoTestLiveStateFile);
     g_keyCmdPath = gameRoot + L"GRFS_AutoTest_KeyCmd.txt";
     g_shotCmdPath = gameRoot + L"GRFS_AutoTest_ShotCmd.txt";
+    g_liveCmdPath = gameRoot + L"GRFS_AutoTest_LiveCmd.txt";
     g_lastKeyCmdSeq = 0;
     g_lastShotCmdSeq = 0;
     g_shotPending.store(false, std::memory_order_release);
@@ -1961,6 +2456,9 @@ void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBa
         g_objWinSec = 0.0;
         g_completedObjEnt = 0u;
         std::memset(g_teamSpawnStats, 0, sizeof(g_teamSpawnStats));
+        std::memset(g_teamSafeObjOppSec, 0, sizeof(g_teamSafeObjOppSec));
+        std::memset(g_teamSafeObjActiveSec, 0, sizeof(g_teamSafeObjActiveSec));
+        std::memset(g_teamSafeObjNeglectedSec, 0, sizeof(g_teamSafeObjNeglectedSec));
         g_teamDeathCoords[0].clear();
         g_teamDeathCoords[1].clear();
         g_teamDeathCoords[2].clear();
@@ -1989,6 +2487,13 @@ void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBa
     g_antiCampRedirects.store(0u, std::memory_order_release);
     g_counterPushTargets.store(0u, std::memory_order_release);
     g_rallyWaveSpawns.store(0u, std::memory_order_release);
+    g_v11OverwatchHolds.store(0u, std::memory_order_release);
+    g_v11AudioSearches.store(0u, std::memory_order_release);
+    g_v11CqbFlankSwitches.store(0u, std::memory_order_release);
+    g_v11MacroGoalsReached.store(0u, std::memory_order_release);
+    g_proactiveReloads.store(0u, std::memory_order_release);
+    g_swapPriToSec.store(0u, std::memory_order_release);
+    g_swapSecToPri.store(0u, std::memory_order_release);
 
     auto readEnvBool = [](const wchar_t* name, bool defaultVal) noexcept -> bool {
         wchar_t val[32]{};
@@ -2519,6 +3024,22 @@ void OnLobbyState(bool inHostedLobby, int lobbyInjectedBots) noexcept {
     }
 }
 
+bool SafeWriteFloatSeH(uintptr_t addr, float val) noexcept {
+    if (!addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if ((mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<volatile float*>(addr) = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void OnMainTick(uint32_t matchState, uint32_t rulesMgr, uint32_t botCount) noexcept {
     if (!g_enabled.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
@@ -2528,6 +3049,14 @@ void OnMainTick(uint32_t matchState, uint32_t rulesMgr, uint32_t botCount) noexc
     g_botCount.store(botCount, std::memory_order_relaxed);
     if (matchState == 7u && g_matchStartMs.load(std::memory_order_acquire) == 0) {
         g_matchStartMs.store(now, std::memory_order_release);
+        g_windowStartMs.store(now, std::memory_order_release);
+    }
+    if (matchState == 7u && rulesMgr != 0u && g_keepMatchAlive.load(std::memory_order_relaxed)) {
+        float matchTime = 0.0f;
+        if (Core::SafeRead(static_cast<uintptr_t>(rulesMgr) + Game::NetRulesOff::kMatchTime, matchTime) &&
+            std::isfinite(matchTime) && matchTime > 120.0f && matchTime < 3600.0f) {
+            SafeWriteFloatSeH(static_cast<uintptr_t>(rulesMgr) + Game::NetRulesOff::kMatchTime, 60.0f);
+        }
     }
 }
 
@@ -2813,6 +3342,239 @@ void ObserveCombatPostureTick(size_t botSlot,
     if (inCombat) {
         if (inCover) b.coverCombatSec += dt;
         else         b.openCombatSec += dt;
+    } else {
+        if (inCover) b.outOfCombatCoverHoldSec += dt;
+        else if (tacState == 0u) b.outOfCombatMoveSec += dt;
+    }
+}
+
+void ObserveBehaviorAuditTick(size_t botSlot,
+                              uint8_t team,
+                              uint8_t policyId,
+                              bool isAlive,
+                              bool weaponArmed,
+                              bool inCombat,
+                              bool inCover,
+                              bool flankedInCover,
+                              bool isInteracting,
+                              bool isReloading,
+                              bool inCounterPush,
+                              bool hasObj,
+                              float distToObj2d,
+                              float distToGoal2d,
+                              bool hasMoveGoal,
+                              bool isSprintingOrSwap,
+                              uint32_t multiEnemyCount,
+                              bool multiEnemyExposedOpen,
+                              bool hasBetterTargetInFront,
+                              float dtSec,
+                              ULONGLONG nowMs) noexcept {
+    if (!g_enabled.load(std::memory_order_acquire) || botSlot >= kMaxBots) return;
+    const double dt = (dtSec > 0.0f && dtSec < 0.5f) ? static_cast<double>(dtSec) : 0.0;
+    if (dt <= 0.0) return;
+
+    std::lock_guard<std::mutex> lock(g_dataMu);
+    BotMotionTracker& b = g_bots[botSlot];
+    b.seen = true;
+    if (team != 0u) b.team = team;
+    b.policyId = policyId;
+    if (b.spawnAuditGraceUntilMs == 0ull) {
+        b.spawnAuditGraceUntilMs = nowMs + 8000ull;
+    }
+    if (!isAlive || !weaponArmed) {
+        b.betterTargetStreakSec = 0.0;
+        b.lastObjDistSample = -1.0f;
+        return;
+    }
+
+    // Dim 1: Off-objective straying without progress
+    if (hasObj && !inCombat && !inCounterPush && nowMs >= b.spawnAuditGraceUntilMs) {
+        b.offObjOutOfCombatSec += dt;
+        bool stalledOffObj = false;
+        if (distToObj2d > 34.0f) {
+            if (b.lastObjDistSample >= 0.0f && (b.lastObjDistSample - distToObj2d) < 0.8f) {
+                stalledOffObj = true;
+            }
+            if (b.lastObjProgressMs == 0ull || (nowMs >= b.lastObjProgressMs && (nowMs - b.lastObjProgressMs) >= 1500ull)) {
+                b.lastObjDistSample = distToObj2d;
+                b.lastObjProgressMs = nowMs;
+            }
+        } else {
+            b.lastObjDistSample = distToObj2d;
+            b.lastObjProgressMs = nowMs;
+        }
+        if (stalledOffObj) {
+            b.offObjStraySec += dt;
+        }
+    } else {
+        b.lastObjDistSample = -1.0f;
+        b.lastObjProgressMs = nowMs;
+    }
+
+    // Dim 2: Multi-enemy bad positioning (exposed in open to >=2 enemies or flanked in cover)
+    if (multiEnemyCount >= 2u) {
+        b.multiEnemySec += dt;
+        if (multiEnemyExposedOpen || (inCover && flankedInCover)) {
+            b.multiEnemyBadPosSec += dt;
+        }
+    }
+
+    // Dim 3: Ignoring closer/exposed better visible target in front (>0.7s streak)
+    if (inCombat && hasBetterTargetInFront) {
+        b.betterTargetStreakSec += dt;
+        if (b.betterTargetStreakSec >= 0.70) {
+            b.ignoredBetterTargetSec += dt;
+            if (b.lastIgnoredTargetEvMs == 0ull || (nowMs >= b.lastIgnoredTargetEvMs && (nowMs - b.lastIgnoredTargetEvMs) >= 3000ull)) {
+                b.lastIgnoredTargetEvMs = nowMs;
+                b.ignoredBetterTargetEvents++;
+            }
+        }
+    } else {
+        b.betterTargetStreakSec = 0.0;
+    }
+
+    // Dim 4: Fast sprint discipline during safe long rotations (>8.5m out of combat)
+    if (!inCombat && !inCover && !isInteracting && !isReloading && hasMoveGoal && distToGoal2d > 8.5f) {
+        b.safeRotateSec += dt;
+        if (isSprintingOrSwap) {
+            b.safeRotateSprintSec += dt;
+        }
+    }
+}
+
+void ObserveTeamObjectiveAuditTick(uint32_t team,
+                                   uint8_t policyId,
+                                   bool objUnlockedAndFree,
+                                   bool humanOwnsTerminal,
+                                   float minEnemyDistToObj,
+                                   float minAllyDistToObj,
+                                   bool anyAllyHackingOrRushing,
+                                   float dtSec) noexcept {
+    (void)policyId;
+    if (!g_enabled.load(std::memory_order_acquire) || (team != 1u && team != 2u)) return;
+    if (!objUnlockedAndFree || humanOwnsTerminal) return;
+    if (minEnemyDistToObj < 16.0f || minAllyDistToObj > 14.0f) return;
+    const double dt = (dtSec > 0.0f && dtSec < 0.5f) ? static_cast<double>(dtSec) : 0.0;
+    if (dt <= 0.0) return;
+
+    std::lock_guard<std::mutex> lock(g_dataMu);
+    g_teamSafeObjOppSec[team] += dt;
+    if (anyAllyHackingOrRushing) {
+        g_teamSafeObjActiveSec[team] += dt;
+    } else {
+        g_teamSafeObjNeglectedSec[team] += dt;
+    }
+}
+
+void ObserveCombatAnomalyTick(size_t botSlot,
+                              uint8_t team,
+                              uint8_t policyId,
+                              bool isAlive,
+                              bool weaponArmed,
+                              bool canPerceiveNow,
+                              bool firedThisTick,
+                              uint8_t noFireReason,
+                              uint16_t magAmmo,
+                              uint16_t resAmmo,
+                              uint32_t activeSlot,
+                              bool emptyDeadEndThisTick,
+                              float dtSec,
+                              ULONGLONG nowMs) noexcept {
+    if (!g_enabled.load(std::memory_order_acquire) || botSlot >= kMaxBots) return;
+    const double dt = (dtSec > 0.0f && dtSec < 0.5f) ? static_cast<double>(dtSec) : 0.0;
+    if (dt <= 0.0) return;
+
+    bool logStall = false;
+    double loggedStreak = 0.0;
+    bool logDry = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dataMu);
+        BotMotionTracker& b = g_bots[botSlot];
+        b.seen = true;
+        if (team != 0u) b.team = team;
+        b.policyId = policyId;
+        if (!isAlive || !weaponArmed) {
+            b.visibleNoFireStreakSec = 0.0;
+            return;
+        }
+        if (canPerceiveNow && !firedThisTick) {
+            b.visibleNoFireStreakSec += dt;
+            if (b.visibleNoFireStreakSec >= 2.5) {
+                b.fireStallSec += dt;
+                if (b.lastFireStallEvMs == 0ull || (nowMs >= b.lastFireStallEvMs && (nowMs - b.lastFireStallEvMs) >= 3500ull)) {
+                    b.lastFireStallEvMs = nowMs;
+                    b.fireStallEvents++;
+                    b.fireStallReasonCounts[noFireReason & 7u]++;
+                    logStall = true;
+                    loggedStreak = b.visibleNoFireStreakSec;
+                }
+            }
+        } else {
+            b.visibleNoFireStreakSec = 0.0;
+        }
+        if (emptyDeadEndThisTick) {
+            if (b.lastEmptyDeadEndMs == 0ull || (nowMs >= b.lastEmptyDeadEndMs && (nowMs - b.lastEmptyDeadEndMs) >= 4000ull)) {
+                b.lastEmptyDeadEndMs = nowMs;
+                b.emptyDeadEndEvents++;
+                logDry = true;
+            }
+        }
+    }
+    if (logStall) {
+        Core::Logger::Log(
+            "AUTOTEST",
+            "FIRE_STALL Bot[%zu] T%u P%u streak=%.2fs reason=%u mag=%u res=%u slot=%u",
+            botSlot + 1u, static_cast<uint32_t>(team), static_cast<uint32_t>(policyId),
+            loggedStreak, static_cast<uint32_t>(noFireReason),
+            static_cast<uint32_t>(magAmmo), static_cast<uint32_t>(resAmmo), activeSlot);
+        Core::Logger::Flush();
+    }
+    if (logDry) {
+        Core::Logger::Log(
+            "AUTOTEST",
+            "EMPTY_DEAD_END Bot[%zu] T%u P%u slot=%u mag=%u res=%u",
+            botSlot + 1u, static_cast<uint32_t>(team), static_cast<uint32_t>(policyId),
+            activeSlot, static_cast<uint32_t>(magAmmo), static_cast<uint32_t>(resAmmo));
+        Core::Logger::Flush();
+    }
+}
+
+void OnBotAimFireAudit(size_t botSlot,
+                       uint8_t team,
+                       float yawErrDeg,
+                       float pitchErrDeg,
+                       float dzM) noexcept {
+    if (!g_enabled.load(std::memory_order_acquire) || botSlot >= kMaxBots) return;
+    bool logMismatch = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dataMu);
+        BotMotionTracker& b = g_bots[botSlot];
+        b.seen = true;
+        if (team != 0u) b.team = team;
+        b.aimAuditShots++;
+        if (yawErrDeg > b.maxAimYawErrDeg) b.maxAimYawErrDeg = yawErrDeg;
+        if (pitchErrDeg > b.maxAimPitchErrDeg) b.maxAimPitchErrDeg = pitchErrDeg;
+        if (yawErrDeg > 12.0f || pitchErrDeg > 10.0f) {
+            b.aimMismatchEvents++;
+            if (b.aimMismatchEvents <= 5u) logMismatch = true;
+        }
+    }
+    if (logMismatch) {
+        Core::Logger::Log(
+            "AUTOTEST",
+            "AIM_VISUAL_MISMATCH Bot[%zu] T%u yawErr=%.1fdeg pitchErr=%.1fdeg dz=%.2fm",
+            botSlot + 1u, static_cast<uint32_t>(team), yawErrDeg, pitchErrDeg, dzM);
+        Core::Logger::Flush();
+    }
+}
+
+void OnWeaponLoopEvent(uint8_t kind) noexcept {
+    if (!g_enabled.load(std::memory_order_acquire)) return;
+    switch (kind) {
+        case 0u: g_proactiveReloads.fetch_add(1u, std::memory_order_relaxed); break;
+        case 1u: g_swapPriToSec.fetch_add(1u, std::memory_order_relaxed); break;
+        case 2u: g_swapSecToPri.fetch_add(1u, std::memory_order_relaxed); break;
+        default: break;
     }
 }
 
@@ -3117,9 +3879,12 @@ void OnBotDeath(size_t botSlot) noexcept {
 
 void OnBotRespawn(size_t botSlot) noexcept {
     if (!g_enabled.load(std::memory_order_acquire) || botSlot >= kMaxBots) return;
+    const ULONGLONG nowMs = GetTickCount64();
     std::lock_guard<std::mutex> lock(g_dataMu);
     g_bots[botSlot].respawns++;
     g_bots[botSlot].hasLastPos = false;
+    g_bots[botSlot].lastObjDistSample = -1.0f;
+    g_bots[botSlot].spawnAuditGraceUntilMs = nowMs + 8000ull;
     ResetBotWindow(g_bots[botSlot]);
 }
 
@@ -3217,6 +3982,10 @@ void OnTacticalDecision(uint8_t kind) noexcept {
         case 4u: g_antiCampRedirects.fetch_add(1u, std::memory_order_relaxed); break;
         case 5u: g_counterPushTargets.fetch_add(1u, std::memory_order_relaxed); break;
         case 6u: g_rallyWaveSpawns.fetch_add(1u, std::memory_order_relaxed); break;
+        case 7u: g_v11OverwatchHolds.fetch_add(1u, std::memory_order_relaxed); break;
+        case 8u: g_v11AudioSearches.fetch_add(1u, std::memory_order_relaxed); break;
+        case 9u: g_v11CqbFlankSwitches.fetch_add(1u, std::memory_order_relaxed); break;
+        case 10u: g_v11MacroGoalsReached.fetch_add(1u, std::memory_order_relaxed); break;
         default: break;
     }
 }
@@ -3524,6 +4293,14 @@ void ObserveBotMotion(size_t botSlot,
         (netDispM <= g_cfg.autoTestSpinMaxNetM) &&
         (efficiency <= g_cfg.autoTestSpinMaxEff) &&
         (maxRadiusM <= g_cfg.autoTestSpinMaxRadiusM);
+
+    // Out-of-combat pacing oscillation detector (tacState==0 walking >= 4.0m with low net progress <= 2.2m)
+    if (tacState == 0u && !inCover && !isInteracting &&
+        pathLenM >= 4.0f && netDispM <= 2.2f &&
+        (b.lastPacingCheckMs == 0ull || (nowMs >= b.lastPacingCheckMs && (nowMs - b.lastPacingCheckMs) >= 4500ull))) {
+        b.lastPacingCheckMs = nowMs;
+        b.aimlessPacingEvents++;
+    }
 
     if (spinCond) {
         b.consecSpinHits++;

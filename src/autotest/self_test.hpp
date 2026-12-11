@@ -10,6 +10,10 @@ namespace AutoTest {
 
 bool IsEnabled() noexcept;
 bool IsNullRenderRequested() noexcept;
+bool IsSandboxKeepAliveActive() noexcept;
+uint8_t GetEffectiveTeamPolicy(uint32_t team, uint8_t fallbackPolicy) noexcept;
+bool ConsumeBrainReloadRequest() noexcept;
+void SetBrainReloadStatus(uint32_t reloadCount, bool externalDllLoaded) noexcept;
 
 void Init(const Core::Config& cfg, const std::wstring& gameRoot, uintptr_t exeBase) noexcept;
 void Shutdown() noexcept;
@@ -100,6 +104,56 @@ void ObserveCombatPostureTick(size_t botSlot,
                               bool inCombat,
                               float dtSec,
                               ULONGLONG nowMs) noexcept;
+void ObserveBehaviorAuditTick(size_t botSlot,
+                              uint8_t team,
+                              uint8_t policyId,
+                              bool isAlive,
+                              bool weaponArmed,
+                              bool inCombat,
+                              bool inCover,
+                              bool flankedInCover,
+                              bool isInteracting,
+                              bool isReloading,
+                              bool inCounterPush,
+                              bool hasObj,
+                              float distToObj2d,
+                              float distToGoal2d,
+                              bool hasMoveGoal,
+                              bool isSprintingOrSwap,
+                              uint32_t multiEnemyCount,
+                              bool multiEnemyExposedOpen,
+                              bool hasBetterTargetInFront,
+                              float dtSec,
+                              ULONGLONG nowMs) noexcept;
+void ObserveTeamObjectiveAuditTick(uint32_t team,
+                                   uint8_t policyId,
+                                   bool objUnlockedAndFree,
+                                   bool humanOwnsTerminal,
+                                   float minEnemyDistToObj,
+                                   float minAllyDistToObj,
+                                   bool anyAllyHackingOrRushing,
+                                   float dtSec) noexcept;
+// reason: 0=Other, 1=Reloading, 2=OutOfAmmo, 3=MoveToCoverOrPatrol, 4=FacingOrAlignGate, 5=CoverHiddenOrNotReady, 6=BusyAction, 7=TriggerNoBullet
+void ObserveCombatAnomalyTick(size_t botSlot,
+                              uint8_t team,
+                              uint8_t policyId,
+                              bool isAlive,
+                              bool weaponArmed,
+                              bool canPerceiveNow,
+                              bool firedThisTick,
+                              uint8_t noFireReason,
+                              uint16_t magAmmo,
+                              uint16_t resAmmo,
+                              uint32_t activeSlot,
+                              bool emptyDeadEndThisTick,
+                              float dtSec,
+                              ULONGLONG nowMs) noexcept;
+void OnBotAimFireAudit(size_t botSlot,
+                       uint8_t team,
+                       float yawErrDeg,
+                       float pitchErrDeg,
+                       float dzM) noexcept;
+void OnWeaponLoopEvent(uint8_t kind) noexcept; // 0=proactiveReload, 1=swapPrimaryToSecondary, 2=swapSecondaryToPrimary
 void ObserveScoreboardMetrics(uintptr_t aiBase,
                               const uint32_t* botUserIds,
                               const uint8_t* botTeams,
@@ -129,7 +183,7 @@ void OnObjectiveActionEvent(size_t botSlot,
                             uint32_t escortsNear,
                             const float pos[3],
                             ULONGLONG nowMs) noexcept;
-void OnTacticalDecision(uint8_t kind) noexcept; // 0=kill_line_avoid, 1=damage_tuck, 2=flank_bound, 3=escort_intercept, 4=anti_camp_redirect, 5=counter_push_target, 6=rally_wave_spawn
+void OnTacticalDecision(uint8_t kind) noexcept; // 0=kill_line_avoid, 1=damage_tuck, 2=flank_bound, 3=escort_intercept, 4=anti_camp_redirect, 5=counter_push_target, 6=rally_wave_spawn, 7=v11_overwatch_hold, 8=v11_audio_search, 9=v11_cqb_flank_switch, 10=v11_macro_goal_reached
 
 void OnBotSpawnSelected(int botSlot,
                         uint8_t team,
