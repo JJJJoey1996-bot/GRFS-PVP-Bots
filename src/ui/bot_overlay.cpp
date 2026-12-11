@@ -658,8 +658,8 @@ void RenderMenuToCanvas(const Snapshot& snap, int selRow) noexcept {
 
     // Title + status strip
     g_menuCanvas.DrawTextAlpha(20, 12, 340, 26,
-                               zh ? L"GRFS PvP Bots  v0.37.0  [独立控制台]"
-                                  : L"GRFS PvP Bots  v0.37.0  [Standalone Console]",
+                               zh ? L"GRFS PvP Bots  v0.38.0  [独立控制台]"
+                                  : L"GRFS PvP Bots  v0.38.0  [Standalone Console]",
                                g_menuCanvas.fontTitle, 0xFFF2F7FFu);
 
     wchar_t phaseBuf[96]{};
