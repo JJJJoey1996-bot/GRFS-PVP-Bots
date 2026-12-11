@@ -97,14 +97,19 @@ function Show-GateReport {
         )) {
             $d = $row.Data
             if ($null -eq $d) { continue }
-            Write-Host ("  {0} (P{1}) : K={2} D={3} KD={4:N2} | CoverK={5} (ADS={6},Blind={7}) OpenK={8} (Stand={9},Move={10}) | CoverShare={11:P1} Throw={12}(V:{13}) | Lives={14}(Var:{15}) | CoverTime={16:P1} OpenDeath={17:P1} | Spin={18} Stuck={19}" -f `
+            Write-Host ("  {0} (P{1}) : K={2} D={3} KD={4:N2} | CoverK={5} (ADS={6},Blind={7}) OpenK={8} (Stand={9},Move={10}) | CoverShare={11:P1} Throw={12}(V:{13}) | Lives={14}(Var:{15}) | CoverTime={16:P1} OpenDeath={17:P1} | OocHold={18:N1}s Pacing={19} | Spin={20} Stuck={21}" -f `
                 $row.Name, $d.policy, $d.scoreboardKills, $d.scoreboardDeaths, [double]$d.kdRatio, `
                 $d.coverGunKills, $d.coverAdsKills, $d.coverBlindKills, `
                 $d.openGunKills, $d.openStandingKills, $d.openMovingKills, `
                 [double]$d.coverKillShare, $d.throws, $d.throwsVariant, `
                 $d.livesSpawned, $d.variantLives, `
-                [double]$d.coverTimeShare, [double]$d.openDeathShare, $d.spinLoops, $d.stuckMoves)
+                [double]$d.coverTimeShare, [double]$d.openDeathShare, [double]$d.outOfCombatCoverHoldSec, $d.aimlessPacingEvents, $d.spinLoops, $d.stuckMoves)
         }
+    }
+    if ($null -ne $rep.tacticalMetrics) {
+        $tm = $rep.tacticalMetrics
+        Write-Host (" V11 Tactical : overwatchHolds={0}  audioSearches={1}  cqbFlankSwitches={2}  macroGoals={3}" -f `
+            $tm.v11OverwatchHolds, $tm.v11AudioSearches, $tm.v11CqbFlankSwitches, $tm.v11MacroGoalsReached) -ForegroundColor Cyan
     }
 
     if ($rep.anomalies -and $rep.anomalies.Count -gt 0) {

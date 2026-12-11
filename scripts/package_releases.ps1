@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v0.37.0",
+    [string]$Version = "v0.38.0",
     [string]$GameRoot = ""
 )
 
@@ -82,7 +82,7 @@ Installation:
 3. Launch Future Soldier DX11.exe.
 
 Key Highlights & Settings ($Version):
-- Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
+- Default AI Policy = V11 Modular Task Brain (Bot Warfare Task Stack + YaPB Danger Heatmap + SAIN Vision/Hearing/Cover Scoring + Questing Bots Squad Objective Director; DBNO finishing & multi-DLC verified)
 - Secondary Deployment Locations: optional F8 host toggle ([ Default ] stock rules by default / [ ON ] always active; [Match] AlwaysEnableSecondarySpawns = false)
 - 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 - Anti-Cheat (PunkBuster): Automatically disabled by GRFS_PvpBots.asi ([General] DisablePunkBuster = true).
@@ -115,7 +115,7 @@ Installation:
 2. Launch Future Soldier DX11.exe.
 
 Key Highlights ($Version):
-- Default AI Policy = V10 (Counter-Wave Rally, 35s Hot-Spawn Cooldown, Disadvantaged Anti-Camp Flank)
+- Default AI Policy = V11 Modular Task Brain (Bot Warfare Task Stack + YaPB Danger Heatmap + SAIN Vision/Hearing/Cover Scoring + Questing Bots Squad Objective Director; DBNO finishing & multi-DLC verified)
 - Secondary Deployment Locations: optional F8 host toggle ([ Default ] stock rules by default / [ ON ] always active; [Match] AlwaysEnableSecondarySpawns = false)
 - 3A Dynamic Spatial Spread Cone + Max-2 Global Attack Token Director + Class Personas (RIF/SCT/ENG)
 
