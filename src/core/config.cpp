@@ -193,7 +193,7 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.botAllowMove = ReadIniBool(L"BotAI", L"AllowMove", true, p);
     cfg.botAllowSprint = ReadIniBool(L"BotAI", L"AllowSprint", true, p);
     cfg.botDiverseWeapons = ReadIniBool(L"BotAI", L"DiverseWeapons", true, p);
-    cfg.botEngageRangeMeters = ReadIniFloat(L"BotAI", L"EngageRangeMeters", 85.0f, 5.0f, 150.0f, p);
+    cfg.botEngageRangeMeters = ReadIniFloat(L"BotAI", L"EngageRangeMeters", 300.0f, 5.0f, 500.0f, p);
     cfg.botBurstSec = ReadIniFloat(L"BotAI", L"BurstSec", 0.55f, 0.05f, 3.0f, p);
     cfg.botBurstPauseSec = ReadIniFloat(L"BotAI", L"BurstPauseSec", 0.42f, 0.10f, 5.0f, p);
     cfg.botReloadSec = ReadIniFloat(L"BotAI", L"ReloadSec", 2.20f, 0.5f, 6.0f, p);
@@ -215,8 +215,8 @@ Config LoadConfig(const std::wstring& iniPath) {
     cfg.botUseNavMesh = ReadIniBool(L"BotAI", L"UseNavMesh", true, p);
     cfg.botUseCover = ReadIniBool(L"BotAI", L"UseCover", true, p);
     cfg.botAllowPatrol = ReadIniBool(L"BotAI", L"AllowPatrol", true, p);
-    cfg.botAiPolicy = ReadIniU32(L"BotAI", L"AiPolicy", 10, p);
-    if (cfg.botAiPolicy > 10) cfg.botAiPolicy = 10;
+    cfg.botAiPolicy = ReadIniU32(L"BotAI", L"AiPolicy", 11, p);
+    if (cfg.botAiPolicy > 11) cfg.botAiPolicy = 11;
     uint32_t uiMenu = ReadIniU32(L"BotAI", L"MenuToggleKey", VK_F8, p);
     if (uiMenu == 0u || uiMenu == VK_F5) {
         uiMenu = VK_F8;
@@ -294,9 +294,11 @@ Config LoadConfig(const std::wstring& iniPath) {
     if (TryGetEnvW(L"GRFS_AUTOTEST_LIVESTATE", envStr) && !envStr.empty()) {
         cfg.autoTestLiveStateFile = envStr;
     }
-    cfg.autoTestTeam1Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM1_POLICY", cfg.botAiPolicy, 0, 10);
-    cfg.autoTestTeam2Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM2_POLICY", cfg.botAiPolicy, 0, 10);
+    cfg.autoTestTeam1Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM1_POLICY", cfg.botAiPolicy, 0, 11);
+    cfg.autoTestTeam2Policy = ReadEnvU32(L"GRFS_AUTOTEST_TEAM2_POLICY", cfg.botAiPolicy, 0, 11);
     cfg.autoTestStopOnObjWin = ReadEnvBool(L"GRFS_AUTOTEST_STOP_ON_OBJ_WIN", cfg.autoTestStopOnObjWin);
+    cfg.autoTestSandbox = ReadEnvBool(L"GRFS_AUTOTEST_SANDBOX", cfg.autoTestSandbox);
+    cfg.humanMatchRecord = ReadIniBool(L"MatchRecorder", L"Enabled", true, p);
 
     return cfg;
 }

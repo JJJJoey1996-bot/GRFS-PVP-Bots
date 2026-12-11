@@ -47,7 +47,7 @@ struct Config {
     bool botAllowMove = true;
     bool botAllowSprint = true;
     bool botDiverseWeapons = true;
-    float botEngageRangeMeters = 85.0f;
+    float botEngageRangeMeters = 300.0f;
     float botBurstSec = 0.55f;
     float botBurstPauseSec = 0.42f;
     float botReloadSec = 2.20f;
@@ -69,7 +69,7 @@ struct Config {
     bool botUseNavMesh = true;
     bool botUseCover = true;
     bool botAllowPatrol = true;
-    uint32_t botAiPolicy = 10; // 0 = V0_Baseline, ..., 8 = V8_CoordinatedObjRiskMemory, 9 = V9_AntiCampFlank, 10 = V10_CounterWaveRally
+    uint32_t botAiPolicy = 11; // 0 = V0_Baseline, ..., 10 = V10_CounterWaveRally, 11 = V11_ModularTaskBrain
 
     // Standalone DX11 Bot UI overlay (never bind VK_F5; reserved by FutureSoldierFix)
     int uiMenuKey = VK_F8;
@@ -101,6 +101,8 @@ struct Config {
     uint32_t autoTestTeam1Policy = 0;
     uint32_t autoTestTeam2Policy = 0;
     bool autoTestStopOnObjWin = false;
+    bool autoTestSandbox = false;
+    bool humanMatchRecord = true;
 };
 
 Config LoadConfig(const std::wstring& iniPath);
