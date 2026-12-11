@@ -148,7 +148,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\run_ai_selftest.ps1
 
 ## 7. A/B 策略演进、复活分布遥测与 V10 验证基线 (`v0.37.0`)
 
-`run_ai_selftest.ps1` 支持 `-Team1Policy` / `-Team2Policy`（范围 `0..10`，对应 `config.cpp` 中 `GRFS_AUTOTEST_TEAM1_POLICY` / `GRFS_AUTOTEST_TEAM2_POLICY`），在锁定完全一致的 **3A 动态空间散布圆锥与攻击令牌参数** 前提下做同场对抗，并额外输出：
+`run_ai_selftest.ps1` 支持 `-Team1Policy` / `-Team2Policy`（范围 `0..11`，对应 `config.cpp` 中 `GRFS_AUTOTEST_TEAM1_POLICY` / `GRFS_AUTOTEST_TEAM2_POLICY`），在锁定完全一致的 **3A 动态空间散布圆锥与攻击令牌参数** 前提下做同场对抗，并额外输出：
 
 - **`spawnMetrics`（复活与死亡聚集指标）**：`primarySpawns`、`secondarySpawns`、`secondarySpawnShare`、`antiCampRedirects`、`earlyDeaths12s`（复活 12 秒内阵亡）、`nearOwnSpawnDeaths25m`、`nearPrimaryBaseDeaths32m`、`maxDeathCluster18m` 与 `deathClusterRatio`（同 `18m` 半径最大死亡簇占比）。
 - **`tacticalMetrics` 扩充计数**：`antiCampRedirects`、`counterPushTargets`、`rallyWaveSpawns`。
@@ -160,3 +160,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\run_ai_selftest.ps1
 - **`V10 vs V9` 换边**（`Pipeline`, 240.3s, `T1=P10` 5v6 `T2=P9`）：`T1(P10)` 以少打多逆转胜出 **`K=24 D=18 KD=1.33`** vs `P9` `18/24 (0.75)`，`196.3s` 拿下目标点（`P10` `spin=0, stuck=0`）。
 - **`V10 vs V10` 镜像**（`Pipeline`, 240.2s）：`Verdict=PASS`（`spin=0, stuck=0, seh=0`, `11/11` armed）；劣势方（`T2`）`secondarySpawns=23/31 (74.2%)`、`antiCampRedirects=17`、`nearPrimaryBaseDeaths32m=0`、`deathClusterRatio=0.3462`。
 - **DLC `Riot` 5 分钟**（`macro_10_Riot.json`, 300.1s, `P10 vs P10`）：`Verdict=PASS`（`spin=0, stuck=0, seh=0`, `11/11` armed，`8/8` 次级部署点全部激活），双方 `nearPrimaryBaseDeaths32m=0`，`deathClusterRatio` 分别为 `0.2632` 与 `0.3571`。
+
+---
+
+## 8. `V11` 模块化大脑单元测试、热重载沙盒、真人复盘与 `v0.38.0` 多 DLC 实测基线
+
+### 8.1 纯 C++ 单元测试（无需启动游戏）
+- 运行 `.\build_x86\Release\GRFS_AiBrainTests.exe`，预期 **`[PASS] All 13 GRFS V11 AI Brain unit tests passed.`**。
+- 无需游戏进程即可验证：**Bot Warfare** 任务栈与卡死脱困、**YaPB** 衰减 3D 危险度网格与多路线分流、**SAIN** 方向性视听威胁记忆与掩体评分、**Questing Bots** 小队宏观目标/职责派单。
+
+### 8.2 实时热重载沙盒与在线指令
+- 开发阶段可通过 [`scripts/start_live_sandbox.ps1`](../scripts/start_live_sandbox.ps1)、[`scripts/hot_reload_brain.ps1`](../scripts/hot_reload_brain.ps1)（仅重编 `GRFS_AiBrain.dll` 实现局内逻辑热更）与 [`scripts/live_cmd.ps1`](../scripts/live_cmd.ps1)（写入 `GRFS_AutoTest_LiveCmd.txt`）加速同局迭代。
+- **注意：** 发布版 `GRFS_PvpBots.asi` 已静态编入全部 V11 代码，运行时零外部 DLL 依赖；每次启动标准 `run_ai_selftest.ps1` 前，务必确保游戏目录没有残留的 `GRFS_AutoTest_LiveCmd.txt`（例如上次留下的 `6 EXIT` 指令），否则自测会在开局后立即退出。
+
+### 8.3 `[MatchRecorder]` 真人实战复盘日志
+- [`src/autotest/human_recorder.cpp`](../src/autotest/human_recorder.cpp) 在 `GRFS_PvpBots.ini` 开启 `[MatchRecorder] Enabled = true` 时（公开发行模板 `configs\GRFS_PvpBots.ini` 默认 `false`），自动记录真人玩家与 BOT 的视野/听觉感知、状态转换、受击前动作及阵亡归因，输出 `GRFS_HumanMatch_Replay.jsonl` 与 `Summary.json`，供量化分析（如 DBNO 补刀耗时、掩体存活率、`9.5m` 近战/掩体界线与反绕后行为）。
+
+### 8.4 局域网自测避坑（Steam SDR 中继冲突）
+- 若联机生态中存在公网 Steam SDR 中继房，`crosscom.toml` 开启 `steam_relay = true` 会使无头自测在 `scr=35` 尝试接入远端主机而超时。
+- **标准做法：** 跑自动化无头自测前，临时把游戏根目录 `crosscom.toml` 中**未注释的配置行**改为 `steam_relay = false`（切局域网模式，切勿误改上方注释行），测试完成后立即恢复为 `steam_relay = true`。
+
+### 8.5 `v0.38.0` V11 多 DLC 地图回归实测基线（LAN 模式，Stock 次级重生点）
+以下基线均在 `AiPolicy=11`、`AlwaysEnableSecondarySpawns=false` 条件下跑通，全部达到 `11/11 armed`、`0 SEH`、`0 stuck`、`0 spin`、`0 fireStall`、`0` 次越界出生点拦截：
+- **DLC `Riot`（120s）：** `Verdict=PASS`，累计开火 `546` 枪，`CoverShare=76.9%`，`CoverTime=24.4%`，`OpenDeath=69.2%`。
+- **DLC `Skyline`（120s）：** `Verdict=PASS`，累计开火 `708` 枪，`CoverShare=91.7%`，`CoverTime=27.4%`，`OpenDeath=83.3%`。
+- **DLC `Palace`（90s）：** `Verdict=PASS`，累计开火 `556` 枪，`CoverShare=50.0%`，`CoverTime=20.6%`。
